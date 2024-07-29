@@ -45,6 +45,7 @@ typedef SSIZE_T ssize_t;
 #endif /* _SSIZE_T_DEFINED */
 #endif /* _MSC_VER */
 
+#include <assert.h>
 #include <limits.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -112,11 +113,21 @@ typedef SSIZE_T ssize_t;
 #define LIBUSB_DEPRECATED_FOR(f)
 #endif /* __GNUC__ */
 
+/* Deprecated, use LIBUSB_PACKED_PUSH/LIBUSB_PACKED_POP instead. */
 #if defined(__GNUC__)
 #define LIBUSB_PACKED __attribute__ ((packed))
 #else
 #define LIBUSB_PACKED
 #endif /* __GNUC__ */
+
+#if defined(_MSC_VER)
+#define LIBUSB_PACKED_PUSH __pragma(pack(push, 1))
+#define LIBUSB_PACKED_POP __pragma(pack(pop))
+#else
+/* GCC, Clang, even Open Watcom v2, all support this. */
+#define LIBUSB_PACKED_PUSH _Pragma("pack(push, 1)")
+#define LIBUSB_PACKED_POP _Pragma("pack(pop)")
+#endif
 
 /** \def LIBUSB_CALL
  * \ingroup libusb_misc
@@ -1189,9 +1200,7 @@ struct libusb_platform_descriptor {
 
 /** \ingroup libusb_asyncio
  * Setup packet for control transfers. */
-#if defined(_MSC_VER) || defined(__WATCOMC__)
-#pragma pack(push, 1)
-#endif
+LIBUSB_PACKED_PUSH
 struct libusb_control_setup {
 	/** Request type. Bits 0:4 determine recipient, see
 	 * \ref libusb_request_recipient. Bits 5:6 determine type, see
@@ -1216,9 +1225,12 @@ struct libusb_control_setup {
 
 	/** Number of bytes to transfer */
 	uint16_t wLength;
-} LIBUSB_PACKED;
-#if defined(_MSC_VER) || defined(__WATCOMC__)
-#pragma pack(pop)
+};
+LIBUSB_PACKED_POP
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 202311L)
+static_assert(sizeof(struct libusb_control_setup) == 8, "struct packing failed");
+#else
+typedef char libusb_h_check_setup_size[(sizeof(struct libusb_control_setup) == 8) ? 1 : -1];
 #endif
 
 #define LIBUSB_CONTROL_SETUP_SIZE (sizeof(struct libusb_control_setup))
