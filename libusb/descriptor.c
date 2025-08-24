@@ -581,7 +581,7 @@ int API_EXPORTED libusb_get_device_descriptor(libusb_device *dev,
  * \see libusb_get_config_descriptor
  */
 int API_EXPORTED libusb_get_active_config_descriptor(libusb_device *dev,
-	struct libusb_config_descriptor **config)
+	struct libusb_config_descriptor * __single *config)
 {
 	assert(dev);
 	assert(config);
@@ -739,7 +739,7 @@ void API_EXPORTED libusb_free_config_descriptor(
 int API_EXPORTED libusb_get_ss_endpoint_companion_descriptor(
 	libusb_context *ctx,
 	const struct libusb_endpoint_descriptor *endpoint,
-	struct libusb_ss_endpoint_companion_descriptor **ep_comp)
+	struct libusb_ss_endpoint_companion_descriptor * __single * ep_comp)
 {
 	assert(endpoint);
 	assert(ep_comp);
@@ -1777,7 +1777,7 @@ int API_EXPORTED libusb_get_device_string(libusb_device *dev,
 		return LIBUSB_ERROR_NOT_SUPPORTED;
 	}
 
-	return usbi_utf8_copy(data, s, length);
+	return usbi_utf8_copy(data, __unsafe_null_terminated_from_indexable(s), length);
 }
 
 /* Get the configuration descriptor for config_value, or the active
@@ -1799,7 +1799,7 @@ int usbi_get_config_string_index(libusb_device *dev,
 {
 	assert(dev);
 	assert(index_out);
-	struct libusb_config_descriptor *config = NULL;
+	struct libusb_config_descriptor *__single config = NULL;
 	int r;
 
 	r = get_config_descriptor_for_value(dev, config_value, &config);
@@ -1820,7 +1820,7 @@ int usbi_get_interface_string_index(libusb_device *dev,
 {
 	assert(dev);
 	assert(index_out);
-	struct libusb_config_descriptor *config = NULL;
+	struct libusb_config_descriptor *__single config = NULL;
 	int r, i, j;
 
 	r = get_config_descriptor_for_value(dev, config_value, &config);
@@ -1909,7 +1909,7 @@ int API_EXPORTED libusb_get_config_string(libusb_device *dev,
 	if (r < 0)
 		return r;
 
-	return usbi_utf8_copy(data, buf, length);
+	return usbi_utf8_copy(data, __unsafe_null_terminated_from_indexable(buf), length);
 }
 
 /** \ingroup libusb_desc
@@ -1984,5 +1984,5 @@ int API_EXPORTED libusb_get_interface_string(libusb_device *dev,
 	if (r < 0)
 		return r;
 
-	return usbi_utf8_copy(data, buf, length);
+	return usbi_utf8_copy(data, __unsafe_null_terminated_from_indexable(buf), length);
 }
