@@ -221,9 +221,14 @@ void usbi_hotplug_exit(struct libusb_context *ctx)
 	}
 	usbi_mutex_unlock(&ctx->hotplug_cbs_lock);
 
+	usbi_mutex_lock(&ctx->event_data_lock);
+	struct list_head hotplug_msgs;
+	list_cut(&hotplug_msgs, &ctx->hotplug_msgs);
+	usbi_mutex_unlock(&ctx->event_data_lock);
+
 	/* free all pending hotplug messages */
-	while (!list_empty(&ctx->hotplug_msgs)) {
-		msg = list_first_entry(ctx->hotplug_msgs, struct usbi_hotplug_message, list);
+	while (!list_empty(&hotplug_msgs)) {
+		msg = list_first_entry(hotplug_msgs, struct usbi_hotplug_message, list);
 
 		/* if the device left, the message holds a reference
 		 * and we must drop it */
