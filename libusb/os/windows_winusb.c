@@ -547,36 +547,65 @@ static bool windows_devnode_settled(struct libusb_context *ctx, struct winusb_de
 // The device's session id is its DEVINST (see the GEN pass)
 bool windows_hotplug_device_settled(struct libusb_device *dev)
 {
-	struct winusb_device_priv *priv = usbi_get_device_priv(dev);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
 
 	return windows_devnode_settled(DEVICE_CTX(dev), priv, (DEVINST)dev->session_data, 0);
+}
+
+// Whether composite_open() can open this interface: it collects the HID and
+// WinUSB-like backends found in priv->usb_interface[], and leaves every other
+// entry alone. A path on its own says nothing, since usbccgp creates one per
+// function regardless of the driver that serves it.
+static bool composite_interface_openable(const struct windows_usb_api_backend *apib, int sub_api)
+{
+	switch (apib->id) {
+	case USB_API_HID:
+		return true;
+	case USB_API_WINUSBX:
+		return sub_api != SUB_API_NOTSET;
+	default:
+		return false;
+	}
 }
 
 // Judged from what the scans actually materialized (the same state
 // libusb_open will use), not from live PnP state, which can disagree with
 // the device interface snapshot a scan enumerates.
-bool windows_hotplug_device_usable(struct libusb_device *dev)
+enum windows_hotplug_usability windows_hotplug_device_usability(struct libusb_device *dev)
 {
-	struct winusb_device_priv *priv = usbi_get_device_priv(dev);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
 	int i;
 
+	// apib stays USB_API_UNSUPPORTED until the HUB or DEV pass finds the
+	// device interface, which Windows only registers once the driver starts
 	if (priv->path == NULL)
-		return false;
+		return WINDOWS_HOTPLUG_DEVICE_NOT_YET;
 
 	switch (priv->apib->id) {
-	case USB_API_COMPOSITE:
-	case USB_API_HID:
-		for (i = 0; i < USB_MAXINTERFACES; i++) {
-			if (priv->usb_interface[i].path != NULL)
-				return true;
-		}
-		return false;
 	case USB_API_HUB:
 	case USB_API_UNSUPPORTED:
-		return false;
+		// Nothing for libusb to open here, whatever the driver stack does
+		// next: waiting for an interface path would never end
+		return WINDOWS_HOTPLUG_DEVICE_NEVER_USABLE;
+	case USB_API_COMPOSITE:
+	case USB_API_HID:
+		// These expose their functions through per-interface paths, but only
+		// the ones composite_open() can open count: a function served by an
+		// in-box driver gets a path too, and libusb cannot open it.
+		// The functions of a composite device come up one by one, so the
+		// first path is only enough once this scan started after the whole
+		// driver stack had settled: the others would fail to be claimed
+		for (i = 0; i < USB_MAXINTERFACES; i++) {
+			if (priv->usb_interface[i].path != NULL &&
+					composite_interface_openable(priv->usb_interface[i].apib,
+						priv->usb_interface[i].sub_api))
+				return (priv->apib->id == USB_API_HID || priv->settled_observed) ?
+					WINDOWS_HOTPLUG_DEVICE_USABLE : WINDOWS_HOTPLUG_DEVICE_NOT_YET;
+		}
+		return WINDOWS_HOTPLUG_DEVICE_NOT_YET;
 	default:
 		// WinUSB-like APIs operate on the device path itself
-		return true;
+		return WINDOWS_HOTPLUG_DEVICE_USABLE;
 	}
 }
 #endif
@@ -2427,16 +2456,15 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 						bus_number++;
 					}
 
-					if (strcmp(priv->dev_id, dev_id) != 0) {
-						usbi_dbg(ctx, "device instance ID for session [%lX] changed", session_id);
-						usbi_detach_device(dev); // usbi_detach_device is equivalent do usbi_disconnect_device but for the firing of LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT
-						libusb_unref_device(dev);
-						goto alloc_device;
-					}
-					if (!usbi_guid_equal(&priv->class_guid, &dev_info_data.ClassGuid)) {
-						usbi_dbg(ctx, "device class GUID for session [%lX] changed", session_id);
-						usbi_detach_device(dev); // usbi_detach_device is equivalent do usbi_disconnect_device but for the firing of LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT
-						libusb_unref_device(dev);
+					if (strcmp(priv->dev_id, dev_id) != 0 ||
+							!usbi_guid_equal(&priv->class_guid, &dev_info_data.ClassGuid)) {
+						usbi_dbg(ctx, "device instance ID or class GUID for session [%lX] changed", session_id);
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+						windows_remove_device(dev);
+#else
+						usbi_detach_device(dev);
+#endif
+						libusb_unref_device(dev); // the ref taken by the session lookup
 						goto alloc_device;
 					}
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
@@ -2542,8 +2570,10 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
 					// Withhold DEVICE_ARRIVED until the scan proves the
 					// device usable (windows_resolve_pending_announcements)
-					if (r == LIBUSB_SUCCESS)
+					if (r == LIBUSB_SUCCESS) {
 						priv->announce_pending = true;
+						priv->pending_since = GetTickCount();
+					}
 #endif
 				}
 				if (r == LIBUSB_SUCCESS) {
