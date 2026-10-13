@@ -5,6 +5,7 @@ For detailed information about the changes below, please see the git log.
 * Add new APIs libusb_get_config_string() and libusb_get_interface_string() to access configuration and interface strings without opening the device
 * LIBUSB_API_VERSION bump to 0x0100010D
 * Various macros in libusbi.h (a private header) were renamed (and changed to functions), if you use them, consider using the new spelling
+* libusb_get_device_string(), libusb_get_config_string(), and libusb_get_interface_string() now accept (and prefer!) zero as the last parameter (length) if the next-to-last parameter (data) is NULL. Previously length had to be strictly positive even when the data pointer was NULL.
 
 2026-05-17: v1.0.30
 * Add hotplug support on Microsoft Windows
