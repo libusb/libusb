@@ -1707,12 +1707,17 @@ static int usbi_utf8_copy(char *tgt, char const *src, int tgt_size) {
  *
  * \param dev the target device. If NULL, LIBUSB_ERROR_INVALID_PARAM is returned.
  * \param string_type the string type to retrieve
- * \param data the data buffer for the UTF-8 encoded string.
+ * \param data the data buffer for the UTF-8 encoded string. If NULL and length=0,
+ * then this function returns the required buffer size for a subsequent
+ * call to this function.
  * \param length the size of the data buffer in bytes.
  *      USB string descriptors cannot be longer than
  *      LIBUSB_DEVICE_STRING_BYTES_MAX.
+ *      If 0 and buffer=NULL, then this function returns the required buffer
+ *      size for a subsequent call to this function.
  * \returns a negative error code or
- *      the actual string length in bytes including the null terminator.
+ *      the actual buffer length in bytes including the null terminator.
+ *      For example, 6 for the string "hello" (5 + 1).
  * \see libusb_get_string_descriptor()
  * \see libusb_get_string_descriptor_ascii()
  *
@@ -1735,6 +1740,19 @@ static int usbi_utf8_copy(char *tgt, char const *src, int tgt_size) {
  *         // handle error
  *     }
  *
+ * Another is to call it once to know how big a buffer is needed, then call
+ * it again with a right-sized buffer:
+ *
+ *     int ret = libusb_get_device_string(dev, LIBUSB_DEVICE_STRING_SERIAL_NUMBER, NULL, 0);
+ *     if (ret < 0) {
+ *         // handle error
+ *     } else {
+ *         char* buffer = (char*)malloc(ret);
+ *         if (buffer) {
+ *             ret = libusb_get_device_string(dev, LIBUSB_DEVICE_STRING_SERIAL_NUMBER, buffer, ret);
+ *         }
+ *     }
+ *
  * This function is commonly used to get the serial number to allow
  * for device selection before opening the selected device.
  */
@@ -1747,14 +1765,32 @@ int API_EXPORTED libusb_get_device_string(libusb_device *dev,
 	if ((string_type < 0) || (string_type >= LIBUSB_DEVICE_STRING_COUNT)) {
 		return LIBUSB_ERROR_INVALID_PARAM;
 	}
-	if (length <= 0) {
+	if (length < 0) {
 		return LIBUSB_ERROR_INVALID_PARAM;
 	}
-	if (NULL == data) {
-		length = 0;
-		data = NULL;
-	} else if (length > 0) {
-		*data = 0;  // return an empty string on errors when possible
+
+#if 1 /* TODO: switch to: #if !defined(LIBUSB_HAS_PTR_CHECK) */
+	/* Before libusb 1.0.31, we required (not just allowed) that length be positive even when the data buffer was NULL.
+	   Check for that deprecated combination and warn. */
+	if (!data) {
+		if (length > 0) {
+			usbi_warn(dev->ctx, "When data buffer is NULL, length should be zero.");
+			data = NULL;
+			length = 0;
+		}
+	}
+#endif
+
+	/* We allow either an actual buffer with an actual size, or both NULL/0. */
+	if (!data && length > 0) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
+	if (data && length == 0) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
+
+	if (NULL != data) {
+		data[0] = 0;  // return an empty string on errors when possible
 	}
 
 	if (NULL == dev->device_strings_utf8[string_type]) {
@@ -1856,9 +1892,10 @@ int usbi_get_interface_string_index(libusb_device *dev,
  * \param dev the target device. If NULL, returns LIBUSB_ERROR_INVALID_PARAM.
  * \param config_value the bConfigurationValue of the configuration, or 0 to
  *      select the device's currently active configuration.
- * \param data the data buffer for the UTF-8 encoded string, or NULL to only
- *      determine the required buffer size (length must still be non-zero).
- * \param length the size of the data buffer in bytes.
+ * \param data the data buffer for the UTF-8 encoded string, or NULL
+ *      (and length = 0) to only determine the required buffer size.
+ * \param length the size of the data buffer in bytes, or 0
+ *      (and data = NULL) to only determine the required buffer size.
  *      USB string descriptors cannot be longer than
  *      LIBUSB_DEVICE_STRING_BYTES_MAX.
  * \returns a negative error code or
@@ -1890,24 +1927,37 @@ int API_EXPORTED libusb_get_config_string(libusb_device *dev,
 	char buf[LIBUSB_DEVICE_STRING_BYTES_MAX];
 	int r;
 
-	if (NULL == dev)
+	if (NULL == dev) {
 		return LIBUSB_ERROR_INVALID_PARAM;
-	if (length <= 0)
+	}
+	if (length < 0) {
 		return LIBUSB_ERROR_INVALID_PARAM;
+	}
+
+	/* We allow either an actual buffer with an actual size, or both NULL/0. */
+	if (!data && length > 0) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
+	if (data && length == 0) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
 
 	/* as in libusb_get_device_string(), data may be NULL to query the
 	 * required buffer size */
-	if (NULL != data)
-		*data = 0;  /* return an empty string on errors when possible */
+	if (NULL != data) {
+		data[0] = 0;  /* return an empty string on errors when possible */
+	}
 
-	if (NULL == usbi_backend.get_config_string)
+	if (NULL == usbi_backend.get_config_string) {
 		return LIBUSB_ERROR_NOT_SUPPORTED;
+	}
 
 	/* Fetch into a full-size buffer, then copy out via usbi_utf8_copy() for
 	 * UTF-8-safe truncation, as libusb_get_device_string() does. */
 	r = usbi_backend.get_config_string(dev, config_value, buf, sizeof(buf));
-	if (r < 0)
+	if (r < 0) {
 		return r;
+	}
 
 	return usbi_utf8_copy(data, buf, length);
 }
@@ -1924,9 +1974,10 @@ int API_EXPORTED libusb_get_config_string(libusb_device *dev,
  *      configuration.
  * \param interface_number the bInterfaceNumber of the interface
  * \param alt_setting the bAlternateSetting of the interface
- * \param data the data buffer for the UTF-8 encoded string, or NULL to only
- *      determine the required buffer size (length must still be non-zero).
- * \param length the size of the data buffer in bytes.
+ * \param data the data buffer for the UTF-8 encoded string, or NULL
+ *      (and length = 0) to only determine the required buffer size.
+ * \param length the size of the data buffer in bytes, or 0
+ *      (and data = NULL) to only determine the required buffer size.
  *      USB string descriptors cannot be longer than
  *      LIBUSB_DEVICE_STRING_BYTES_MAX.
  * \returns a negative error code or
@@ -1964,25 +2015,38 @@ int API_EXPORTED libusb_get_interface_string(libusb_device *dev,
 	char buf[LIBUSB_DEVICE_STRING_BYTES_MAX];
 	int r;
 
-	if (NULL == dev)
+	if (NULL == dev) {
 		return LIBUSB_ERROR_INVALID_PARAM;
-	if (length <= 0)
+	}
+	if (length < 0) {
 		return LIBUSB_ERROR_INVALID_PARAM;
+	}
+
+	/* We allow either an actual buffer with an actual size, or both NULL/0. */
+	if (!data && length > 0) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
+	if (data && length == 0) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
 
 	/* as in libusb_get_device_string(), data may be NULL to query the
 	 * required buffer size */
-	if (NULL != data)
-		*data = 0;  /* return an empty string on errors when possible */
+	if (NULL != data) {
+		data[0] = 0;  /* return an empty string on errors when possible */
+	}
 
-	if (NULL == usbi_backend.get_interface_string)
+	if (NULL == usbi_backend.get_interface_string) {
 		return LIBUSB_ERROR_NOT_SUPPORTED;
+	}
 
 	/* Fetch into a full-size buffer, then copy out via usbi_utf8_copy() for
 	 * UTF-8-safe truncation, as libusb_get_device_string() does. */
 	r = usbi_backend.get_interface_string(dev, config_value,
 		interface_number, alt_setting, buf, sizeof(buf));
-	if (r < 0)
+	if (r < 0) {
 		return r;
+	}
 
 	return usbi_utf8_copy(data, buf, length);
 }
