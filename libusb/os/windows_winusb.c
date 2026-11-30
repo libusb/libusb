@@ -661,12 +661,15 @@ static bool exclusive_claim_requested(struct libusb_device_handle *dev_handle)
  * Lock order is autoinit_lock -> interface_lock; nothing held under
  * autoinit_lock may re-enter the public API.
  */
-static int auto_initialize(struct libusb_transfer *transfer, int *interface_number, int api_type)
+static int auto_initialize(struct libusb_transfer *transfer, int *interface_number, int api_type,
+	int requested_interface)
 {
 	struct winusb_device_handle_priv *handle_priv =
 		get_winusb_device_handle_priv(transfer->dev_handle);
 	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(transfer->dev_handle->dev);
 	int current_interface = *interface_number;
+	int first_interface = 0;
+	int last_interface = USB_MAXINTERFACES;
 	int r = LIBUSB_SUCCESS;
 
 	switch (api_type) {
@@ -680,6 +683,15 @@ static int auto_initialize(struct libusb_transfer *transfer, int *interface_numb
 	if (!usbi_atomic_load(&transfer->dev_handle->dev->attached))
 		return LIBUSB_ERROR_NO_DEVICE;
 
+	// A request addressed to a specific interface must be sent through that
+	// interface's handle, so only a request without one may use any interface.
+	if (requested_interface >= 0) {
+		if (requested_interface >= USB_MAXINTERFACES)
+			return LIBUSB_ERROR_NOT_FOUND;
+		first_interface = requested_interface;
+		last_interface = requested_interface + 1;
+	}
+
 	usbi_mutex_lock(&autoinit_lock);
 	if (current_interface < 0) { // No serviceable interface was found
 		// Status of the last initialization attempt, returned to the caller when
@@ -688,7 +700,7 @@ static int auto_initialize(struct libusb_transfer *transfer, int *interface_numb
 		// exposes no interface of this API type.
 		int init_status = LIBUSB_ERROR_NOT_FOUND;
 
-		for (current_interface = 0; current_interface < USB_MAXINTERFACES; current_interface++) {
+		for (current_interface = first_interface; current_interface < last_interface; current_interface++) {
 			// Must initialize an interface of the same API type
 			if (priv->usb_interface[current_interface].apib->id != api_type)
 				continue;
@@ -704,13 +716,13 @@ static int auto_initialize(struct libusb_transfer *transfer, int *interface_numb
 
 			// The device is gone, no other interface is going to fare better
 			if (init_status == LIBUSB_ERROR_NO_DEVICE) {
-				current_interface = USB_MAXINTERFACES;
+				current_interface = last_interface;
 				break;
 			}
 		}
-		if (current_interface == USB_MAXINTERFACES) {
+		if (current_interface == last_interface) {
 			r = init_status;
-			usbi_err(usbi_transfer_ctx(transfer), "could not auto-initialize any interface: %s",
+			usbi_err(usbi_transfer_ctx(transfer), "could not auto-initialize an interface: %s",
 				libusb_error_name(r));
 		}
 	} else {
@@ -2970,9 +2982,8 @@ static int winusb_initialize_interface(struct libusb_device_handle *dev_handle, 
 
 	usbi_mutex_lock(&priv->interface_lock);
 
-	safe_free(priv->usb_interface[iface].endpoint);
-	priv->usb_interface[iface].nb_endpoints = 0;
-
+	// The endpoint table is shared by every handle of the device, so only
+	// replace it once the initialization succeeded.
 	r = priv->apib->initialize_interface(SUB_API_NOTSET, dev_handle, iface);
 
 	if (r == LIBUSB_SUCCESS)
@@ -3553,33 +3564,12 @@ static void winusbx_exit(void)
 static int winusbx_open(int sub_api, struct libusb_device_handle *dev_handle)
 {
 	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
-	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
-	HANDLE file_handle;
-	int i;
 
 	CHECK_WINUSBX_AVAILABLE(sub_api);
 
-	// WinUSB requires a separate handle for each interface
-	for (i = 0; i < USB_MAXINTERFACES; i++) {
-		if ((priv->usb_interface[i].path != NULL)
-				&& (priv->usb_interface[i].apib->id == USB_API_WINUSBX)) {
-			file_handle = windows_open(dev_handle, priv->usb_interface[i].path, GENERIC_READ | GENERIC_WRITE);
-			if (file_handle == INVALID_HANDLE_VALUE) {
-				usbi_err(usbi_handle_ctx(dev_handle), "could not open device %s (interface %d): %s", priv->usb_interface[i].path, i, windows_error_str(0));
-				switch (GetLastError()) {
-				case ERROR_FILE_NOT_FOUND: // The device was disconnected
-					return LIBUSB_ERROR_NO_DEVICE;
-				case ERROR_ACCESS_DENIED:
-					return LIBUSB_ERROR_ACCESS;
-				default:
-					return LIBUSB_ERROR_IO;
-				}
-			}
-
-			handle_priv->interface_handle[i].dev_handle = file_handle;
-		}
-	}
-
+	// Do not open every WinUSB interface here. A composite device can expose
+	// interfaces as independent child devices, and another process may own one
+	// of them. Open the interface-specific handle when it is initialized.
 	return LIBUSB_SUCCESS;
 }
 
@@ -3706,6 +3696,112 @@ static int winusbx_configure_endpoints(int sub_api, struct libusb_device_handle 
 	return LIBUSB_SUCCESS;
 }
 
+static int winusbx_ensure_dev_handle(struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	HANDLE file_handle;
+	DWORD error;
+
+	if (HANDLE_VALID(handle_priv->interface_handle[iface].dev_handle))
+		return LIBUSB_SUCCESS;
+
+	if ((priv->usb_interface[iface].path == NULL)
+			|| (priv->usb_interface[iface].apib->id != USB_API_WINUSBX))
+		return LIBUSB_ERROR_NOT_FOUND;
+
+	file_handle = windows_open(dev_handle, priv->usb_interface[iface].path, GENERIC_READ | GENERIC_WRITE);
+	if (file_handle == INVALID_HANDLE_VALUE) {
+		error = GetLastError();
+		usbi_err(usbi_handle_ctx(dev_handle), "could not open device %s (interface %d): %s",
+			priv->usb_interface[iface].path, iface, windows_error_str(error));
+		switch (error) {
+		case ERROR_FILE_NOT_FOUND: // The device was disconnected
+			return LIBUSB_ERROR_NO_DEVICE;
+		case ERROR_ACCESS_DENIED:
+			return LIBUSB_ERROR_ACCESS;
+		default:
+			return LIBUSB_ERROR_IO;
+		}
+	}
+
+	handle_priv->interface_handle[iface].dev_handle = file_handle;
+	return LIBUSB_SUCCESS;
+}
+
+/*
+ * The interface whose handle every interface of the same Windows function is
+ * derived from: the first interface of an IAD group, the interface itself for
+ * an independent interface of a usbccgp device, or interface 0 for a plain
+ * WinUSB device. Each function has its own file handle, which belongs to this
+ * interface.
+ */
+static uint8_t winusbx_function_root(struct winusb_device_priv *priv, uint8_t iface)
+{
+	if (priv->usb_interface[iface].num_associated_interfaces != 0)
+		return priv->usb_interface[iface].first_associated_interface;
+	if (priv->apib->id == USB_API_COMPOSITE)
+		return iface;
+	return 0;
+}
+
+/*
+ * Close the file handle of a function once none of its interfaces is in use,
+ * so that other processes can open it. The root handle is kept as long as it
+ * is claimed itself or an interface derived from it is initialized, and is
+ * freed after all of them.
+ */
+static void winusbx_close_idle_function(int sub_api, struct libusb_device_handle *dev_handle, uint8_t root)
+{
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	HANDLE handle;
+	int i;
+
+	for (i = 0; i < USB_MAXINTERFACES; i++) {
+		if ((i != root) && (winusbx_function_root(priv, (uint8_t)i) == root)
+				&& HANDLE_VALID(handle_priv->interface_handle[i].api_handle))
+			return;
+	}
+
+	handle = handle_priv->interface_handle[root].api_handle;
+	if (HANDLE_VALID(handle)) {
+		if (!handle_priv->interface_handle[root].parent_only)
+			return;
+		WinUSBX[sub_api].Free(handle);
+	}
+
+	handle = handle_priv->interface_handle[root].dev_handle;
+	if (HANDLE_VALID(handle))
+		CloseHandle(handle);
+
+	handle_priv->interface_handle[root].api_handle = INVALID_HANDLE_VALUE;
+	handle_priv->interface_handle[root].dev_handle = INVALID_HANDLE_VALUE;
+	handle_priv->interface_handle[root].parent_only = false;
+}
+
+/*
+ * Stop using an initialized interface. Associated interfaces are freed before
+ * the root handle they were derived from, which is released only when its last
+ * user is gone.
+ */
+static void winusbx_free_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+{
+	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	uint8_t root = winusbx_function_root(priv, iface);
+
+	if (iface == root) {
+		handle_priv->interface_handle[iface].parent_only = true;
+	} else {
+		WinUSBX[sub_api].Free(handle_priv->interface_handle[iface].api_handle);
+		handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
+		handle_priv->interface_handle[iface].dev_handle = INVALID_HANDLE_VALUE;
+	}
+
+	winusbx_close_idle_function(sub_api, dev_handle, root);
+}
+
 static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
 {
 	struct libusb_context *ctx = usbi_handle_ctx(dev_handle);
@@ -3725,6 +3821,16 @@ static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle
 
 	CHECK_WINUSBX_AVAILABLE(sub_api);
 
+	// An interface may already have been initialized as the first interface
+	// while another interface was claimed before it, or automatically for a
+	// control transfer. Initializing it again would overwrite and leak the
+	// existing api_handle (the one any associated interface was derived from),
+	// so treat an already-initialized interface as done.
+	if (HANDLE_VALID(handle_priv->interface_handle[iface].api_handle)) {
+		handle_priv->interface_handle[iface].parent_only = false;
+		return LIBUSB_SUCCESS;
+	}
+
 	// If the device is composite, but using the default Windows composite parent driver (usbccgp)
 	// or if it's the first WinUSB-like interface, we get a handle through Initialize().
 	// If it's an associated interface, and is the first one (iface==bFirstInterface), we also
@@ -3735,17 +3841,10 @@ static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle
 	    (!is_associated_interface || (iface==priv->usb_interface[iface].first_associated_interface))) {
 		// composite device (independent interfaces) or interface 0
 
-		// This interface may already have been auto-initialized as the first
-		// interface while another interface was claimed before it. Calling
-		// Initialize() again on the same handle would overwrite and leak the
-		// existing api_handle (the one any associated interface was derived
-		// from), so treat an already-initialized interface as done.
-		if (HANDLE_VALID(handle_priv->interface_handle[iface].api_handle))
-			return LIBUSB_SUCCESS;
-
+		r = winusbx_ensure_dev_handle(dev_handle, iface);
+		if (r != LIBUSB_SUCCESS)
+			return r;
 		file_handle = handle_priv->interface_handle[iface].dev_handle;
-		if (!HANDLE_VALID(file_handle))
-			return LIBUSB_ERROR_NOT_FOUND;
 
 		if (!WinUSBX[sub_api].Initialize(file_handle, &winusb_handle)) {
 			handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
@@ -3754,7 +3853,8 @@ static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle
 			case ERROR_BAD_COMMAND:
 				// The device was disconnected
 				usbi_err(ctx, "could not access interface %u: %s", iface, windows_error_str(0));
-				return LIBUSB_ERROR_NO_DEVICE;
+				r = LIBUSB_ERROR_NO_DEVICE;
+				goto fail;
 			default:
 				// it may be that we're using the libusb0 filter driver.
 				// TODO: can we move this whole business into the K/0 DLL?
@@ -3793,14 +3893,16 @@ static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle
 					}
 				}
 				if (r != LIBUSB_SUCCESS)
-					return r;
+					goto fail;
 				if (!found_filter) {
 					usbi_err(ctx, "could not access interface %u: %s", iface, windows_error_str(err));
-					return LIBUSB_ERROR_ACCESS;
+					r = LIBUSB_ERROR_ACCESS;
+					goto fail;
 				}
 			}
 		}
 		handle_priv->interface_handle[iface].api_handle = winusb_handle;
+		handle_priv->interface_handle[iface].parent_only = false;
 	} else {
 		if (is_associated_interface) {
 			initialized_iface = priv->usb_interface[iface].first_associated_interface;
@@ -3817,30 +3919,41 @@ static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle
 		// It is a requirement for multiple interface devices on Windows that, to you
 		// must first initialize the first interface before you initialize the others
 		if (!HANDLE_VALID(winusb_handle)) {
+			r = winusbx_ensure_dev_handle(dev_handle, initialized_iface);
+			if (r != LIBUSB_SUCCESS)
+				return r;
 			file_handle = handle_priv->interface_handle[initialized_iface].dev_handle;
 			if (WinUSBX[sub_api].Initialize(file_handle, &winusb_handle)) {
 				handle_priv->interface_handle[initialized_iface].api_handle = winusb_handle;
+				handle_priv->interface_handle[initialized_iface].parent_only = true;
 				usbi_warn(ctx, "auto-initialized interface %u (required to initialize %u with WinUSB)", initialized_iface, iface);
 			} else {
 				usbi_warn(ctx, "failed to auto-initialize interface %u (required to initialize %u with WinUSB): %s",
 						initialized_iface, iface, windows_error_str(0));
-				return LIBUSB_ERROR_ACCESS;
+				r = LIBUSB_ERROR_ACCESS;
+				goto fail;
 			}
 		}
 		if (!WinUSBX[sub_api].GetAssociatedInterface(winusb_handle, (UCHAR)(iface - 1 - initialized_iface),
 			&handle_priv->interface_handle[iface].api_handle)) {
 			handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
-			switch (GetLastError()) {
+			err = GetLastError();
+			switch (err) {
 			case ERROR_NO_MORE_ITEMS:   // invalid iface
-				return LIBUSB_ERROR_NOT_FOUND;
+				r = LIBUSB_ERROR_NOT_FOUND;
+				break;
 			case ERROR_BAD_COMMAND:     // The device was disconnected
-				return LIBUSB_ERROR_NO_DEVICE;
+				r = LIBUSB_ERROR_NO_DEVICE;
+				break;
 			case ERROR_ALREADY_EXISTS:  // already initialized
-				return LIBUSB_ERROR_BUSY;
+				r = LIBUSB_ERROR_BUSY;
+				break;
 			default:
-				usbi_err(ctx, "could not initialize interface %u: %s", iface, windows_error_str(0));
-				return LIBUSB_ERROR_ACCESS;
+				usbi_err(ctx, "could not initialize interface %u: %s", iface, windows_error_str(err));
+				r = LIBUSB_ERROR_ACCESS;
+				break;
 			}
+			goto fail;
 		}
 		handle_priv->interface_handle[iface].dev_handle = handle_priv->interface_handle[initialized_iface].dev_handle;
 	}
@@ -3848,6 +3961,12 @@ static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle
 	usbi_dbg(ctx, "initialized interface %u", iface);
 
 	return LIBUSB_SUCCESS;
+
+fail:
+	// Do not keep the file handle of a function that could not be initialized,
+	// unless another interface of it is still in use.
+	winusbx_close_idle_function(sub_api, dev_handle, winusbx_function_root(priv, iface));
+	return r;
 }
 
 static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
@@ -3856,12 +3975,14 @@ static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
 	struct winusb_device_priv *priv = usbi_get_device_priv(dev_handle->dev);
 	HANDLE winusb_handle;
-	bool was_initialized;
+	bool was_in_use;
 	int r;
 
 	CHECK_WINUSBX_AVAILABLE(sub_api);
 
-	was_initialized = HANDLE_VALID(handle_priv->interface_handle[iface].api_handle);
+	// A handle kept only as the parent of an associated interface is not in use yet
+	was_in_use = HANDLE_VALID(handle_priv->interface_handle[iface].api_handle)
+		&& !handle_priv->interface_handle[iface].parent_only;
 
 	r = winusbx_initialize_interface(sub_api, dev_handle, iface);
 	if (r != 0)
@@ -3873,19 +3994,15 @@ static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev
 		if (WinUSBX[sub_api].ClaimInterface) {
 			if (!WinUSBX[sub_api].ClaimInterface(winusb_handle, iface, 0)) {
 				usbi_dbg(ctx, "could not claim interface %u: %s", iface, windows_error_str(0));
-				if (!was_initialized) {
-					WinUSBX[sub_api].Free(winusb_handle);
-					handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
-				}
+				if (!was_in_use)
+					winusbx_free_interface(sub_api, dev_handle, iface);
 				return LIBUSB_ERROR_BUSY;
 			}
 		} else if (sub_api != SUB_API_WINUSB) {
 			// Too old to enforce; do not pretend otherwise
 			usbi_warn(ctx, "libusbK DLL does not support claiming interfaces");
-			if (!was_initialized) {
-				WinUSBX[sub_api].Free(winusb_handle);
-				handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
-			}
+			if (!was_in_use)
+				winusbx_free_interface(sub_api, dev_handle, iface);
 			return LIBUSB_ERROR_NOT_SUPPORTED;
 		}
 		// WinUSB permits a single open, so exclusion is already in force
@@ -3908,8 +4025,7 @@ static int winusbx_deinitialize_interface(int sub_api, struct libusb_device_hand
 	if (!HANDLE_VALID(winusb_handle))
 		return LIBUSB_ERROR_NOT_FOUND;
 
-	WinUSBX[sub_api].Free(winusb_handle);
-	handle_priv->interface_handle[iface].api_handle = INVALID_HANDLE_VALUE;
+	winusbx_free_interface(sub_api, dev_handle, iface);
 
 	return LIBUSB_SUCCESS;
 }
@@ -4025,6 +4141,7 @@ static int winusbx_submit_control_transfer(int sub_api, struct usbi_transfer *it
 	HANDLE winusb_handle;
 	OVERLAPPED *overlapped;
 	int current_interface;
+	int requested_interface = -1;
 	int r;
 
 	CHECK_WINUSBX_AVAILABLE(sub_api);
@@ -4036,12 +4153,16 @@ static int winusbx_submit_control_transfer(int sub_api, struct usbi_transfer *it
 	if (size > MAX_CTRL_BUFFER_LENGTH)
 		return LIBUSB_ERROR_INVALID_PARAM;
 
-	if ((setup->RequestType & 0x1F) == LIBUSB_RECIPIENT_INTERFACE)
-		current_interface = check_valid_interface(transfer->dev_handle, setup->Index & 0xff, USB_API_WINUSBX);
-	else
+	// WinUSB addresses an interface request to the interface of the handle it
+	// is sent through, so it must be sent through the requested interface.
+	if ((setup->RequestType & 0x1F) == LIBUSB_RECIPIENT_INTERFACE) {
+		requested_interface = setup->Index & 0xff;
+		current_interface = check_valid_interface(transfer->dev_handle, (unsigned short)requested_interface, USB_API_WINUSBX);
+	} else {
 		current_interface = get_valid_interface(transfer->dev_handle, USB_API_WINUSBX);
+	}
 	if (current_interface < 0) {
-		r = auto_initialize(transfer, &current_interface, USB_API_WINUSBX);
+		r = auto_initialize(transfer, &current_interface, USB_API_WINUSBX, requested_interface);
 		if (r != LIBUSB_SUCCESS)
 			return r;
 	}
@@ -5520,7 +5641,7 @@ static int hid_submit_control_transfer(int sub_api, struct usbi_transfer *itrans
 
 	current_interface = get_valid_interface(dev_handle, USB_API_HID);
 	if (current_interface < 0) {
-		r = auto_initialize(transfer, &current_interface, USB_API_HID);
+		r = auto_initialize(transfer, &current_interface, USB_API_HID, -1);
 		if (r != LIBUSB_SUCCESS)
 			return r;
 	}

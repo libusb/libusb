@@ -306,6 +306,7 @@ struct winusb_device_handle_priv {
 	struct {
 		HANDLE dev_handle; // WinUSB needs an extra handle for the file
 		HANDLE api_handle; // used by the API to communicate with the device
+		bool parent_only; // api_handle is only kept for the associated interfaces derived from it
 		uint8_t zlp[USB_MAXENDPOINTS]; // Current per-endpoint SHORT_PACKET_TERMINATE status (enum WINUSB_ZLP)
 	} interface_handle[USB_MAXINTERFACES];
 	int autoinit_count[USB_MAXINTERFACES]; // For auto-deinitialization
