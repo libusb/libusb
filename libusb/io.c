@@ -1343,7 +1343,7 @@ void API_EXPORTED libusb_free_transfer(struct libusb_transfer *transfer)
 	if (itransfer->dev)
 		libusb_unref_device(itransfer->dev);
 
-	unsigned char *ptr = usbi_transfer_to_transfer_priv(itransfer);
+	void *ptr = usbi_transfer_to_transfer_priv(itransfer);
 	assert(ptr == itransfer->priv);
 	free(ptr);
 }
@@ -1603,7 +1603,7 @@ int API_EXPORTED libusb_submit_transfer(struct libusb_transfer *transfer)
  *   \ref libusb_reset_device.
  *
  * \param transfer the transfer to cancel
- * \returns 0 on success
+ * \returns \ref LIBUSB_SUCCESS on success
  * \returns \ref LIBUSB_ERROR_NOT_FOUND if the transfer is not in progress,
  * already complete, or already cancelled.
  * \returns a LIBUSB_ERROR code on failure
