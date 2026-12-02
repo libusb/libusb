@@ -60,10 +60,15 @@ static const mach_port_t darwin_default_master_port = 0;
 static usbi_mutex_static_t libusb_darwin_at_mutex = USBI_MUTEX_INITIALIZER;
 static usbi_cond_t libusb_darwin_at_cond = USBI_COND_INITIALIZER;
 
+/* not defined in SDKs before macOS 10.7 */
+#ifndef CF_RETURNS_RETAINED
+#define CF_RETURNS_RETAINED
+#endif
+
 #define LIBUSB_DARWIN_STARTUP_FAILURE ((CFRunLoopRef) -1)
 
-static CFRunLoopRef libusb_darwin_acfl = NULL; /* event cf loop */
-static CFRunLoopSourceRef libusb_darwin_acfls = NULL; /* shutdown signal for event cf loop */
+static CFRunLoopRef libusb_darwin_acfl GUARDED_BY(libusb_darwin_at_mutex); /* event cf loop */
+static CFRunLoopSourceRef libusb_darwin_acfls GUARDED_BY(libusb_darwin_at_mutex); /* shutdown signal for event cf loop */
 
 /* Lock ordering: the per-device lock (struct darwin_cached_device, dpriv->lock)
    may be held when acquiring darwin_cached_devices_mutex (e.g. via
@@ -77,7 +82,9 @@ static CFRunLoopSourceRef libusb_darwin_acfls = NULL; /* shutdown signal for eve
    before dpriv->lock. Consequently, code holding dpriv->lock must not call
    public libusb_* functions that take locks (e.g. libusb_release_interface).
    Lock-free ones such as libusb_get_active_config_descriptor are tolerated
-   but discouraged. */
+   but discouraged. libusb_darwin_at_mutex is the innermost lock. darwin_exit
+   holds it across pthread_join, so the event thread must not take it after it
+   signals shutdown. */
 static usbi_mutex_t darwin_cached_devices_mutex = USBI_MUTEX_INITIALIZER;
 static struct list_head darwin_cached_devices GUARDED_BY(darwin_cached_devices_mutex);
 static int init_count GUARDED_BY(darwin_cached_devices_mutex);
@@ -107,6 +114,9 @@ static int darwin_clear_halt_locked(struct libusb_device_handle *dev_handle, uns
 static int darwin_reset_device(struct libusb_device_handle *dev_handle) REQUIRES(dev_handle->lock);
 static int darwin_detach_kernel_driver (struct libusb_device_handle *dev_handle, uint8_t interface) REQUIRES(dev_handle->lock);
 static int darwin_detach_kernel_driver_locked (struct libusb_device_handle *dev_handle, uint8_t interface) REQUIRES(dev_handle->lock);
+#if MAX_INTERFACE_VERSION >= 700
+static int darwin_capture_release_interface(struct libusb_device_handle *dev_handle, uint8_t iface) REQUIRES(dev_handle->lock);
+#endif
 static void darwin_async_io_callback (void *refcon, IOReturn result, void *arg0);
 
 static enum libusb_error darwin_scan_devices(struct libusb_context *ctx);
@@ -1409,10 +1419,10 @@ static IOReturn darwin_request_descriptor (usb_device_t device, UInt8 desc, UInt
   return (*device)->DeviceRequestTO (device, &req);
 }
 
-/* device is passed explicitly because this is called from
+/* device and service are passed explicitly because this is called from
    darwin_get_cached_device with darwin_cached_devices_mutex held, before the
-   pending replacement (if any) has been adopted into dev->device */
-static enum libusb_error darwin_cache_device_descriptor (struct libusb_context *ctx, struct darwin_cached_device *dev, usb_device_t device) {
+   pending replacement (if any) has been adopted into dev->device and dev->service */
+static enum libusb_error darwin_cache_device_descriptor (struct libusb_context *ctx, struct darwin_cached_device *dev, usb_device_t device, io_service_t service) REQUIRES(darwin_cached_devices_mutex) {
   int retries = 1;
   long delay = 30000; /* microseconds */
   int unsuspended = 0, try_unsuspend = 1, try_reconfigure = 1;
@@ -1427,12 +1437,51 @@ static enum libusb_error darwin_cache_device_descriptor (struct libusb_context *
   (*device)->GetDeviceProduct (device, &idProduct);
   (*device)->GetDeviceVendor (device, &idVendor);
 
+  /* Try synthesize a device descriptor from OS cached values.
+     If anything fails, fall back to requesting descriptor from device. */
+  do {
+    IOUSBDeviceDescriptor *desc = &dev->dev_descriptor;
+    UInt16 bcdDevice, bcdUSB;
+
+    if (!get_ioregistry_value_number (service, CFSTR("bcdUSB"), kCFNumberSInt16Type, &bcdUSB))
+      break;
+
+    if (!get_ioregistry_value_number (service, CFSTR("bMaxPacketSize0"), kCFNumberSInt8Type, &desc->bMaxPacketSize0))
+      break;
+
+    usbi_dbg (ctx, "synthesizing device descriptor from cached OS values");
+
+    desc->bcdUSB = libusb_cpu_to_le16(bcdUSB);
+    desc->bDeviceClass = bDeviceClass;
+    (*device)->GetDeviceSubClass (device, &desc->bDeviceSubClass);
+    (*device)->GetDeviceProtocol (device, &desc->bDeviceProtocol);
+
+    desc->idVendor = libusb_cpu_to_le16(idVendor);
+    desc->idProduct = libusb_cpu_to_le16(idProduct);
+    (*device)->GetDeviceReleaseNumber (device, &bcdDevice);
+    desc->bcdDevice = libusb_cpu_to_le16(bcdDevice);
+
+    (*device)->USBGetManufacturerStringIndex (device, &desc->iManufacturer);
+    (*device)->USBGetProductStringIndex (device, &desc->iProduct);
+    (*device)->USBGetSerialNumberStringIndex (device, &desc->iSerialNumber);
+    (*device)->GetNumberOfConfigurations (device, &desc->bNumConfigurations);
+
+    desc->bDescriptorType = LIBUSB_DT_DEVICE;
+    desc->bLength = LIBUSB_DT_DEVICE_SIZE;
+
+    if (desc->bNumConfigurations == 0)
+      break;
+
+    goto done_desc;
+  } while (0);
+
   /* According to Apple's documentation the device must be open for DeviceRequest but we may not be able to open some
    * devices and Apple's USB Prober doesn't bother to open the device before issuing a descriptor request.  Still,
    * to follow the spec as closely as possible, try opening the device */
   is_open = ((*device)->USBDeviceOpenSeize(device) == kIOReturnSuccess);
 
   do {
+    usbi_info (ctx, "requesting device descriptor from device");
     /**** retrieve device descriptor ****/
     ret = darwin_request_descriptor (device, kUSBDeviceDesc, 0, &dev->dev_descriptor, sizeof(dev->dev_descriptor));
 
@@ -1524,6 +1573,7 @@ static enum libusb_error darwin_cache_device_descriptor (struct libusb_context *
     return LIBUSB_ERROR_NO_DEVICE;
   }
 
+done_desc:
   usbi_dbg (ctx, "cached device descriptor:");
   usbi_dbg (ctx, "  bDescriptorType:    0x%02x", dev->dev_descriptor.bDescriptorType);
   usbi_dbg (ctx, "  bcdUSB:             0x%04x", libusb_le16_to_cpu (dev->dev_descriptor.bcdUSB));
@@ -1704,7 +1754,7 @@ static enum libusb_error darwin_get_cached_device(struct libusb_context *ctx, io
     IOObjectRetain (service);
 
     /* cache the device descriptor */
-    ret = darwin_cache_device_descriptor(ctx, new_device, device);
+    ret = darwin_cache_device_descriptor(ctx, new_device, device, service);
     if (ret)
       break;
 
@@ -1880,6 +1930,52 @@ static enum libusb_error darwin_scan_devices(struct libusb_context *ctx) {
   return LIBUSB_SUCCESS;
 }
 
+static void darwin_device_release_event_source (struct darwin_device_handle_priv *priv) {
+  if (priv->cfSource) {
+    assert (NULL != priv->runloop);  /* retained before the source is created */
+    CFRunLoopRemoveSource (priv->runloop, priv->cfSource, kCFRunLoopCommonModes);
+    CFRelease (priv->cfSource);
+    priv->cfSource = NULL;
+  }
+  if (priv->runloop) {
+    CFRelease (priv->runloop);
+    priv->runloop = NULL;
+  }
+}
+
+static void darwin_interface_release_event_source (struct darwin_interface *cInterface) {
+  if (cInterface->cfSource) {
+    assert (NULL != cInterface->runloop);  /* retained before the source is created */
+    CFRunLoopRemoveSource (cInterface->runloop, cInterface->cfSource, kCFRunLoopDefaultMode);
+    CFRelease (cInterface->cfSource);
+    cInterface->cfSource = NULL;
+  }
+  if (cInterface->runloop) {
+    CFRelease (cInterface->runloop);
+    cInterface->runloop = NULL;
+  }
+}
+
+/* Returns NULL if the event thread published no run loop. Callers keep the
+   reference for as long as their source is registered, because libusb_exit
+   can clear the global at any time. The run loop stays valid, but it does not
+   stay running: a source added during libusb_exit may never run. */
+static CFRunLoopRef darwin_retain_event_runloop (void) CF_RETURNS_RETAINED EXCLUDES(libusb_darwin_at_mutex) {
+  CFRunLoopRef runloop;
+
+  usbi_mutex_lock (&libusb_darwin_at_mutex);
+  runloop = libusb_darwin_acfl;
+  if (LIBUSB_DARWIN_STARTUP_FAILURE == runloop) {
+    runloop = NULL;
+  }
+  if (runloop) {
+    CFRetain (runloop);
+  }
+  usbi_mutex_unlock (&libusb_darwin_at_mutex);
+
+  return runloop;
+}
+
 /* must be called while holding dpriv->lock */
 static int darwin_open_locked (struct libusb_device_handle *dev_handle) {
   struct darwin_device_handle_priv *priv = (struct darwin_device_handle_priv *)usbi_get_device_handle_priv(dev_handle);
@@ -1906,11 +2002,29 @@ static int darwin_open_locked (struct libusb_device_handle *dev_handle) {
       priv->is_open = true;
     }
 
+    priv->runloop = darwin_retain_event_runloop ();
+    if (NULL == priv->runloop) {
+      usbi_err (usbi_handle_ctx (dev_handle), "no event thread run loop, cannot open device");
+
+      if (priv->is_open) {
+        (*dpriv->device)->USBDeviceClose (dpriv->device);
+      }
+
+      priv->is_open = false;
+
+      return LIBUSB_ERROR_OTHER;
+    }
+
     /* create async event source */
     kresult = (*dpriv->device)->CreateDeviceAsyncEventSource (dpriv->device,
                                                                                 &priv->cfSource);
     if (kresult != kIOReturnSuccess) {
       usbi_err (usbi_handle_ctx (dev_handle), "CreateDeviceAsyncEventSource: %s", darwin_error_str(kresult));
+
+      /* the handle can still be closed, so leave no source behind */
+      priv->cfSource = NULL;
+      CFRelease (priv->runloop);
+      priv->runloop = NULL;
 
       if (priv->is_open) {
         (*dpriv->device)->USBDeviceClose (dpriv->device);
@@ -1921,10 +2035,8 @@ static int darwin_open_locked (struct libusb_device_handle *dev_handle) {
       return darwin_to_libusb (kresult);
     }
 
-    CFRetain (libusb_darwin_acfl);
-
     /* add the cfSource to the async run loop */
-    CFRunLoopAddSource(libusb_darwin_acfl, priv->cfSource, kCFRunLoopCommonModes);
+    CFRunLoopAddSource(priv->runloop, priv->cfSource, kCFRunLoopCommonModes);
   }
 
   /* device opened successfully */
@@ -1962,17 +2074,16 @@ static void darwin_close_locked (struct libusb_device_handle *dev_handle) {
   dpriv->open_count--;
   if (NULL == dpriv->device) {
     usbi_warn (usbi_handle_ctx (dev_handle), "darwin_close device missing IOService");
+
+    /* the core frees the handle after close returns, so remove the source and
+       decrement the run loop reference count here */
+    darwin_device_release_event_source (priv);
     return;
   }
 
   if (0 == dpriv->open_count) {
     /* delete the device's async event source */
-    if (priv->cfSource) {
-      CFRunLoopRemoveSource (libusb_darwin_acfl, priv->cfSource, kCFRunLoopDefaultMode);
-      CFRelease (priv->cfSource);
-      priv->cfSource = NULL;
-      CFRelease (libusb_darwin_acfl);
-    }
+    darwin_device_release_event_source (priv);
 
     if (priv->is_open) {
       /* close the device */
@@ -2030,6 +2141,7 @@ static int darwin_get_configuration(struct libusb_device_handle *dev_handle, uin
 static int darwin_set_configuration_locked(struct libusb_device_handle *dev_handle, int config) REQUIRES(dev_handle->lock) {
   struct darwin_cached_device *dpriv = DARWIN_CACHED_DEVICE(dev_handle->dev);
   IOReturn kresult;
+  int ret = LIBUSB_SUCCESS;
   uint8_t i;
 
   if (config == -1)
@@ -2046,13 +2158,23 @@ static int darwin_set_configuration_locked(struct libusb_device_handle *dev_hand
     return darwin_to_libusb (kresult);
 
   /* Reclaim any interfaces. */
-  for (i = 0 ; i < USB_MAXINTERFACES ; i++)
-    if (dev_handle->claimed_interfaces & (1U << i))
-      darwin_claim_interface (dev_handle, i);
+  for (i = 0 ; i < USB_MAXINTERFACES ; i++) {
+    if (dev_handle->claimed_interfaces & (1U << i)) {
+      int claim_ret = darwin_claim_interface (dev_handle, i);
+      if (LIBUSB_SUCCESS != claim_ret) {
+        /* leave the bit set: the core's close path releases the interface and
+           reattaches the kernel driver */
+        darwin_release_interface (dev_handle, i);
+        usbi_err (usbi_handle_ctx (dev_handle), "could not reclaim interface %u: %d", i, claim_ret);
+        if (LIBUSB_SUCCESS == ret)
+          ret = claim_ret;
+      }
+    }
+  }
 
   atomic_store_explicit(&dpriv->active_config, (UInt8)config, memory_order_relaxed);
 
-  return LIBUSB_SUCCESS;
+  return ret;
 }
 
 static int darwin_set_configuration(struct libusb_device_handle *dev_handle, int config) EXCLUDES(dev_handle->lock) {
@@ -2245,6 +2367,10 @@ static int darwin_claim_interface(struct libusb_device_handle *dev_handle, uint8
     return LIBUSB_ERROR_NOT_FOUND;
   }
 
+  /* release any interface still held here, or the QueryInterface below
+     overwrites the plug-in and it is never closed */
+  darwin_release_interface (dev_handle, iface);
+
   /* Do the actual claim */
   kresult = (*plugInInterface)->QueryInterface(plugInInterface,
                                                CFUUIDGetUUIDBytes(get_interface_interface_id()),
@@ -2277,12 +2403,23 @@ static int darwin_claim_interface(struct libusb_device_handle *dev_handle, uint8
     return ret;
   }
 
-  cInterface->cfSource = NULL;
+  cInterface->runloop = darwin_retain_event_runloop ();
+  if (NULL == cInterface->runloop) {
+    usbi_err (ctx, "no event thread run loop, cannot claim interface");
+
+    /* can't continue without an async event source */
+    (void)darwin_release_interface (dev_handle, iface);
+
+    return LIBUSB_ERROR_OTHER;
+  }
 
   /* create async event source */
   kresult = (*IOINTERFACE(cInterface))->CreateInterfaceAsyncEventSource (IOINTERFACE(cInterface), &cInterface->cfSource);
   if (kresult != kIOReturnSuccess) {
     usbi_err (ctx, "could not create async event source");
+
+    /* the release below must not use a source that was never created */
+    cInterface->cfSource = NULL;
 
     /* can't continue without an async event source */
     (void)darwin_release_interface (dev_handle, iface);
@@ -2291,7 +2428,7 @@ static int darwin_claim_interface(struct libusb_device_handle *dev_handle, uint8
   }
 
   /* add the cfSource to the async thread's run loop */
-  CFRunLoopAddSource(libusb_darwin_acfl, cInterface->cfSource, kCFRunLoopDefaultMode);
+  CFRunLoopAddSource(cInterface->runloop, cInterface->cfSource, kCFRunLoopDefaultMode);
 
   usbi_dbg (ctx, "interface opened");
 
@@ -2305,6 +2442,10 @@ static int darwin_release_interface(struct libusb_device_handle *dev_handle, uin
   /* current interface */
   struct darwin_interface *cInterface = &priv->interfaces[iface];
 
+  /* do this before the check below: a failed re-claim can leave a source with
+     no interface to close */
+  darwin_interface_release_event_source (cInterface);
+
   /* Check to see if an interface is open */
   if (!IOINTERFACE(cInterface)) {
     return LIBUSB_SUCCESS;
@@ -2312,13 +2453,6 @@ static int darwin_release_interface(struct libusb_device_handle *dev_handle, uin
 
   /* clean up endpoint data */
   cInterface->num_endpoints = 0;
-
-  /* delete the interface's async event source */
-  if (cInterface->cfSource) {
-    CFRunLoopRemoveSource (libusb_darwin_acfl, cInterface->cfSource, kCFRunLoopDefaultMode);
-    CFRelease (cInterface->cfSource);
-    cInterface->cfSource = NULL;
-  }
 
   kresult = (*IOINTERFACE(cInterface))->USBInterfaceClose(IOINTERFACE(cInterface));
   if (kresult != kIOReturnSuccess)
@@ -2413,8 +2547,19 @@ static int darwin_set_interface_altsetting_locked(struct libusb_device_handle *d
     /* For some reason we need to reclaim the interface after the pipe error with some versions of macOS */
     ret = darwin_claim_interface (dev_handle, iface);
     if (LIBUSB_SUCCESS != ret) {
+      /* clear the bit first: the release below can re-enumerate the device,
+         and the restore re-claims every interface still marked claimed */
+      dev_handle->claimed_interfaces &= ~(1U << iface);
+
+      /* release as the public API does, so an auto-detached kernel driver is
+         attached again */
+#if MAX_INTERFACE_VERSION >= 700
+      darwin_capture_release_interface (dev_handle, iface);
+#else
       darwin_release_interface (dev_handle, iface);
-      usbi_err (usbi_handle_ctx (dev_handle), "could not reclaim interface: %s", darwin_error_str(kresult));
+#endif
+      usbi_err (usbi_handle_ctx (dev_handle), "could not reclaim interface: %d", ret);
+      return ret;
     }
     ret = check_alt_setting_and_clear_halt(dev_handle, altsetting, cInterface);
   }
@@ -2464,6 +2609,20 @@ static int darwin_clear_halt(struct libusb_device_handle *dev_handle, unsigned c
   return ret;
 }
 
+/* releases the interfaces the caller had claimed and restores the claim bits */
+static void darwin_restore_state_unwind (struct libusb_device_handle *dev_handle,
+                                         unsigned long claimed_interfaces) REQUIRES(dev_handle->lock) {
+  for (uint8_t iface = 0 ; iface < USB_MAXINTERFACES ; ++iface) {
+    if (claimed_interfaces & (1U << iface)) {
+      darwin_release_interface (dev_handle, iface);
+    }
+  }
+
+  /* the core's close path releases each claimed interface, which drains
+     capture_count and reattaches the kernel driver */
+  dev_handle->claimed_interfaces = claimed_interfaces;
+}
+
 /* must be called while holding dev_handle->lock (protects the
    claimed_interfaces bits cleared and rebuilt here) and dpriv->lock */
 static enum libusb_error darwin_restore_state (struct libusb_device_handle *dev_handle, uint8_t active_config,
@@ -2482,7 +2641,6 @@ static enum libusb_error darwin_restore_state (struct libusb_device_handle *dev_
   priv->is_open = false;
   dpriv->open_count = 1;
 
-  /* clean up open interfaces */
   darwin_close_locked (dev_handle);
 
   /* re-open the device */
@@ -2490,6 +2648,7 @@ static enum libusb_error darwin_restore_state (struct libusb_device_handle *dev_
   dpriv->open_count = open_count;
   if (LIBUSB_SUCCESS != ret) {
     /* could not restore configuration */
+    darwin_restore_state_unwind (dev_handle, claimed_interfaces);
     return LIBUSB_ERROR_NOT_FOUND;
   }
 
@@ -2499,6 +2658,7 @@ static enum libusb_error darwin_restore_state (struct libusb_device_handle *dev_
     ret = darwin_set_configuration_locked (dev_handle, active_config);
     if (LIBUSB_SUCCESS != ret) {
       usbi_dbg (ctx, "darwin/restore_state: could not restore configuration");
+      darwin_restore_state_unwind (dev_handle, claimed_interfaces);
       return LIBUSB_ERROR_NOT_FOUND;
     }
   }
@@ -2516,6 +2676,7 @@ static enum libusb_error darwin_restore_state (struct libusb_device_handle *dev_
       ret = darwin_claim_interface (dev_handle, iface);
       if (LIBUSB_SUCCESS != ret) {
         usbi_dbg (ctx, "darwin/restore_state: could not claim interface %u", iface);
+        darwin_restore_state_unwind (dev_handle, claimed_interfaces);
         return LIBUSB_ERROR_NOT_FOUND;
       }
 
@@ -3564,6 +3725,10 @@ static int darwin_capture_release_interface(struct libusb_device_handle *dev_han
   if (ret != LIBUSB_SUCCESS) {
     return ret;
   }
+
+  /* clear the bit before the reattach below: it re-enumerates the device, and
+     the restore claims every interface still marked claimed */
+  dev_handle->claimed_interfaces &= ~(1U << iface);
 
   usbi_mutex_lock(&dpriv->lock);
   if (dev_handle->auto_detach_kernel_driver && dpriv->capture_count > 0) {
