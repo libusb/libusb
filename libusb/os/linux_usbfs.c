@@ -135,7 +135,7 @@ struct linux_device_priv {
 	void *descriptors;
 	size_t descriptors_len;
 	struct config_descriptor *config_descriptors;
-	int active_config; /* cache val for !sysfs_available  */
+	usbi_atomic_t active_config; /* cache val for !sysfs_available  */
 };
 
 struct linux_device_handle_priv {
@@ -1108,7 +1108,7 @@ static int op_get_active_config_descriptor(struct libusb_device *dev,
 			return r;
 	} else {
 		/* Use cached bConfigurationValue */
-		active_config = priv->active_config;
+		active_config = (int)usbi_atomic_load(&priv->active_config);
 	}
 
 	if (active_config == -1) {
@@ -1141,7 +1141,7 @@ static int op_get_config_descriptor(struct libusb_device *dev,
 }
 
 /* send a control message to retrieve active configuration */
-static int usbfs_get_active_config(struct libusb_device *dev, int fd)
+static int usbfs_get_active_config(struct libusb_device *dev, int fd, int *config)
 {
 	struct linux_device_priv *priv = (struct linux_device_priv *)usbi_get_device_priv(dev);
 	uint8_t active_config = 0;
@@ -1169,19 +1169,19 @@ static int usbfs_get_active_config(struct libusb_device *dev, int fd)
 		 * the configuration descriptors, otherwise treat the device
 		 * as unconfigured. */
 		if (priv->config_descriptors)
-			priv->active_config = (int)priv->config_descriptors[0].desc->bConfigurationValue;
+			*config = (int)priv->config_descriptors[0].desc->bConfigurationValue;
 		else
-			priv->active_config = -1;
+			*config = -1;
 	} else if (active_config == 0) {
 		if (dev_has_config0(dev)) {
 			/* some buggy devices have a configuration 0, but we're
 			 * reaching into the corner of a corner case here. */
-			priv->active_config = 0;
+			*config = 0;
 		} else {
-			priv->active_config = -1;
+			*config = -1;
 		}
 	} else {
-		priv->active_config = (int)active_config;
+		*config = (int)active_config;
 	}
 
 	return LIBUSB_SUCCESS;
@@ -1213,7 +1213,7 @@ static int initialize_device(struct libusb_device *dev, uint8_t busnum,
 	struct linux_device_priv *priv = (struct linux_device_priv *)usbi_get_device_priv(dev);
 	struct libusb_context *ctx = usbi_device_ctx(dev);
 	size_t alloc_len;
-	int fd, speed, r;
+	int fd, speed, r, active_config;
 	ssize_t nb;
 
 	dev->bus_number = busnum;
@@ -1310,13 +1310,11 @@ static int initialize_device(struct libusb_device *dev, uint8_t busnum,
 		 * requests when the kernel can describe the device. Read the
 		 * sysfs bConfigurationValue first; ask the device only if that
 		 * read fails. */
-		int active_config;
-
 		if (wrapped_fd_get_active_config(dev, wrapped_fd,
 				&active_config) == LIBUSB_SUCCESS) {
 			usbi_dbg(ctx, "active configuration %d for wrapped device from sysfs bConfigurationValue",
 				 active_config);
-			priv->active_config = active_config;
+			usbi_atomic_store(&priv->active_config, active_config);
 			return LIBUSB_SUCCESS;
 		}
 		usbi_dbg(ctx, "no sysfs bConfigurationValue for wrapped device, asking the device");
@@ -1332,14 +1330,17 @@ static int initialize_device(struct libusb_device *dev, uint8_t busnum,
 		usbi_warn(ctx, "Missing rw usbfs access; cannot determine "
 			       "active configuration descriptor");
 		if (priv->config_descriptors)
-			priv->active_config = (int)priv->config_descriptors[0].desc->bConfigurationValue;
+			active_config = (int)priv->config_descriptors[0].desc->bConfigurationValue;
 		else
-			priv->active_config = -1; /* No config dt */
+			active_config = -1; /* No config dt */
+		usbi_atomic_store(&priv->active_config, active_config);
 
 		return LIBUSB_SUCCESS;
 	}
 
-	r = usbfs_get_active_config(dev, fd);
+	r = usbfs_get_active_config(dev, fd, &active_config);
+	if (r == LIBUSB_SUCCESS)
+		usbi_atomic_store(&priv->active_config, active_config);
 	if (fd != wrapped_fd)
 		close(fd);
 
@@ -1778,24 +1779,12 @@ static int op_get_configuration(struct libusb_device_handle *handle,
 	} else {
 		struct linux_device_handle_priv *hpriv = (struct linux_device_handle_priv *)usbi_get_device_handle_priv(handle);
 
-		r = usbfs_get_active_config(handle->dev, hpriv->fd);
+		r = usbfs_get_active_config(handle->dev, hpriv->fd, &active_config);
 		if (r == LIBUSB_SUCCESS) {
 			int kernel_config;
 
-			active_config = priv->active_config;
-
-			/* usbfs_get_active_config() has already written
-			 * priv->active_config: the device's answer, or a
-			 * config_descriptors[0] guess when the request fails
-			 * with anything but ENODEV. This arm overwrites it
-			 * with the sysfs bConfigurationValue; it does not
-			 * prevent the write. priv->active_config is the cache
-			 * op_get_active_config_descriptor() reads.
-			 *
-			 * The request itself stays. It is what reports a
-			 * disconnect, and libusb_get_configuration() is
-			 * documented to return LIBUSB_ERROR_NO_DEVICE when the
-			 * device has been disconnected. */
+			/* Keep the device reply private until the sysfs check finishes:
+			 * descriptor readers can access the cache during this call. */
 			if (hpriv->fd_keep &&
 			    wrapped_fd_get_active_config(handle->dev, hpriv->fd,
 					&kernel_config) == LIBUSB_SUCCESS) {
@@ -1805,9 +1794,9 @@ static int op_get_configuration(struct libusb_device_handle *handle,
 						 "sysfs bConfigurationValue reports %d, "
 						 "keeping the sysfs value",
 						 active_config, kernel_config);
-				priv->active_config = kernel_config;
 				active_config = kernel_config;
 			}
+			usbi_atomic_store(&priv->active_config, active_config);
 		}
 	}
 	if (r < 0)
@@ -1847,7 +1836,7 @@ static int op_set_configuration(struct libusb_device_handle *handle, int config)
 		if (config == 0 && !dev_has_config0(handle->dev))
 			config = -1;
 
-		priv->active_config = config;
+		usbi_atomic_store(&priv->active_config, config);
 	}
 
 	return LIBUSB_SUCCESS;
