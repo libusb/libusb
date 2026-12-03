@@ -21,31 +21,23 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "libusb.h"
-
 /*
  * Apple documents the async read/write callback's arg0 as the number of
  * bytes actually transferred, including when the transfer times out, so
- * preserve that count.
+ * this returns that count.
  *
  * macOS 15 on Apple Silicon was observed reporting the full requested
- * length with stale data on a timed-out bulk IN transfer (the MT7961
- * reproduction). A full-length bulk IN transfer should complete as
- * success, not timeout, so treat only that anomalous case as zero.
- * Partial timeouts and all OUT, control and interrupt transfers keep the
- * reported size.
+ * length, with the buffer untouched, on a kIOUSBTransactionTimeout of a
+ * ReadPipeAsyncTO transfer (the MT7961 reproduction). This returns zero
+ * for that case only. Partial counts, and every other call, keep the
+ * reported count.
  */
-static inline uint32_t darwin_timeout_transferred(bool timed_out,
-                                                  int transfer_type,
-                                                  uint8_t endpoint,
+static inline uint32_t darwin_timeout_transferred(bool raw_timeout,
+                                                  bool read_pipe_to,
                                                   uint32_t reported,
                                                   uint32_t length)
 {
-  if (timed_out &&
-      (transfer_type == LIBUSB_TRANSFER_TYPE_BULK ||
-       transfer_type == LIBUSB_TRANSFER_TYPE_BULK_STREAM) &&
-      (endpoint & LIBUSB_ENDPOINT_DIR_MASK) == LIBUSB_ENDPOINT_IN &&
-      reported == length)
+  if (raw_timeout && read_pipe_to && reported == length)
     return 0;
   return reported;
 }

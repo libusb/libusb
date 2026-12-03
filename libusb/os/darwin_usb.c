@@ -2970,6 +2970,9 @@ static int submit_bulk_transfer(struct usbi_transfer *itransfer) REQUIRES(itrans
   if (pipe_properties.transfer_type != kUSBInterrupt)
     itransfer->timeout_flags |= USBI_TRANSFER_OS_HANDLES_TIMEOUT;
 
+  /* Darwin selects ReadPipeAsyncTO by pipe type, not by transfer type */
+  tpriv->read_pipe_to = pipe_properties.transfer_type != kUSBInterrupt && usbi_is_xferin(transfer);
+
   /* publish the submit-side transfer state to darwin_async_io_callback
      (see submit_fence in struct usbi_transfer) */
   usbi_atomic_store(&itransfer->submit_fence, 1);
@@ -3410,10 +3413,15 @@ static int darwin_handle_transfer_completion (struct usbi_transfer *itransfer) {
   } else if (!is_isoc &&
              (kIOReturnSuccess == tpriv->result || kIOReturnUnderrun == tpriv->result ||
               kIOUSBTransactionTimeout == tpriv->result)) {
-    /* Timeout byte counts are valid unless this is the stale full-length bulk IN case. */
-    itransfer->transferred += darwin_timeout_transferred (
-        kIOUSBTransactionTimeout == tpriv->result, transfer->type, transfer->endpoint,
-        tpriv->size, (uint32_t) transfer->length);
+    /* Timeout byte counts are valid unless this is the stale full-length
+       ReadPipeAsyncTO case. */
+    const bool raw_timeout = kIOUSBTransactionTimeout == tpriv->result;
+    const uint32_t counted = darwin_timeout_transferred (
+        raw_timeout, tpriv->read_pipe_to, tpriv->size, (uint32_t) transfer->length);
+    if (counted != tpriv->size)
+      usbi_warn (ctx, "discarding stale byte count on bulk IN timeout: endpoint 0x%02x, reported %u, requested %u",
+                 transfer->endpoint, (unsigned) tpriv->size, (unsigned) transfer->length);
+    itransfer->transferred += counted;
   }
 
   /* it is ok to handle cancelled transfers without calling usbi_handle_transfer_cancellation (we catch timeout transfers) */

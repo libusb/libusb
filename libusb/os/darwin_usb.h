@@ -178,6 +178,9 @@ struct darwin_transfer_priv {
      failure path if the callback will never run. */
   usb_interface_t zlp_interface;
   uint8_t zlp_pipeRef;
+  /* set when submitted with ReadPipeAsyncTO (bulk-pipe IN, whatever the
+     libusb transfer type) */
+  bool read_pipe_to;
 
   /* Completion status */
   IOReturn result;
