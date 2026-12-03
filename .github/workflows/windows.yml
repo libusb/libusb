@@ -13,6 +13,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  watcom-header:
+    name: Open Watcom 2.0 | Win32 public header
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: open-watcom/setup-watcom@v1
+        with:
+          version: '2.0'
+          target: nt
+      - run: wcc386 -bt=nt -za99 -zp4 -i=libusb .private\win32-header-check.c
+
   source-archive:
     name: W-2022 | VS 2022 | x64 | Marked source archive without Git/sh
     runs-on: windows-2022

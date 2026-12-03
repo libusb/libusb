@@ -37,21 +37,24 @@ jobs:
       - name: setup prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends autoconf automake libtool pkg-config
+          apt-get install -y --no-install-recommends autoconf automake libtool libudev-dev pkg-config
 
       - name: bootstrap
         run: ./bootstrap.sh
 
-      - name: build libusb with C23
+      - name: build libusb and tests with C23 (netlink and udev)
         env:
           CC: gcc
           CFLAGS: -std=c23
         run: |
           gcc --version
-          mkdir build-c23
-          cd build-c23 || exit 1
-          ../configure --disable-udev
-          make -j"$(nproc)"
+          for udev in no yes; do
+            build_dir="build-c23-udev-$udev"
+            mkdir "$build_dir"
+            (cd "$build_dir" && ../configure --enable-udev="$udev" --enable-tests-build)
+            # Build check-only test programs without running USB tests in the container.
+            make -C "$build_dir" -j"$(nproc)" check TESTS=
+          done
 
   build:
     runs-on: ubuntu-latest
