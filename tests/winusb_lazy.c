@@ -1,6 +1,22 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Test the Windows backend with real file handles and a mock WinUSB driver. */
+#include <config.h>
+#include <stdlib.h>
+
+static int fail_endpoint_allocation;
+
+static void *test_malloc(size_t size)
+{
+	if (fail_endpoint_allocation && size == 1) {
+		fail_endpoint_allocation = 0;
+		return NULL;
+	}
+	return malloc(size);
+}
+
+#define malloc(size) test_malloc(size)
 #include "../libusb/os/windows_winusb.c"
+#undef malloc
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 
@@ -52,6 +68,24 @@ static BOOL WINAPI mock_policy(HANDLE api, UCHAR endpoint, ULONG policy, ULONG l
 	return TRUE;
 }
 
+static UCHAR driver_altsetting;
+static unsigned int resets;
+static BOOL reset_result = TRUE;
+
+static BOOL WINAPI mock_set_altsetting(HANDLE api, UCHAR altsetting)
+{
+	CHECK(api == &child);
+	driver_altsetting = altsetting;
+	return TRUE;
+}
+
+static BOOL WINAPI mock_reset(HANDLE api)
+{
+	CHECK(api == &root);
+	resets++;
+	return reset_result;
+}
+
 static struct usbi_transfer *control(struct libusb_device_handle *handle, uint8_t recipient, uint16_t index)
 {
 	struct libusb_transfer *transfer = libusb_alloc_transfer(0);
@@ -76,7 +110,9 @@ int main(void)
 		9, LIBUSB_DT_INTERFACE, 0, 0, 0, 0xff, 0, 0, 0,
 		9, LIBUSB_DT_INTERFACE, 1, 0, 0, 0xff, 0, 0, 0,
 		9, LIBUSB_DT_INTERFACE, 2, 0, 1, 0xff, 0, 0, 0,
-		7, LIBUSB_DT_ENDPOINT, 0x82, LIBUSB_TRANSFER_TYPE_BULK, 64, 0, 0
+		7, LIBUSB_DT_ENDPOINT, 0x82, LIBUSB_TRANSFER_TYPE_BULK, 64, 0, 0,
+		9, LIBUSB_DT_INTERFACE, 2, 1, 1, 0xff, 0, 0, 0,
+		7, LIBUSB_DT_ENDPOINT, 0x83, LIBUSB_TRANSFER_TYPE_BULK, 64, 0, 0
 	};
 	PUSB_CONFIGURATION_DESCRIPTOR descriptor = (PUSB_CONFIGURATION_DESCRIPTOR)config;
 	char dir[MAX_PATH], busy[MAX_PATH], available[MAX_PATH];
@@ -212,6 +248,42 @@ int main(void)
 	handoff = CreateFileA(available, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
 	CHECK(HANDLE_VALID(handoff));
 	CloseHandle(handoff);
+
+	// Publish alternate setting 1, then fail its one-byte endpoint allocation.
+	config[2] = sizeof(config);
+	WinUSBX[SUB_API_WINUSB].SetCurrentAlternateSetting = mock_set_altsetting;
+	CHECK(libusb_claim_interface(handle, 2) == LIBUSB_SUCCESS);
+	CHECK(interface_by_endpoint(priv, get_winusb_device_handle_priv(handle), 0x82) == 2);
+	fail_endpoint_allocation = 1;
+	CHECK(libusb_set_interface_alt_setting(handle, 2, 1) == LIBUSB_ERROR_NO_MEM);
+	CHECK(!fail_endpoint_allocation && driver_altsetting == 1);
+	CHECK(interface_by_endpoint(priv, get_winusb_device_handle_priv(handle), 0x82) < 0);
+	CHECK(libusb_set_interface_alt_setting(handle, 2, 1) == LIBUSB_SUCCESS);
+	CHECK(interface_by_endpoint(priv, get_winusb_device_handle_priv(handle), 0x83) == 2);
+	CHECK(libusb_release_interface(handle, 2) == LIBUSB_SUCCESS);
+
+	// A reset after releasing the child must reopen and release a libusbK root.
+	WinUSBX[SUB_API_LIBUSBK] = WinUSBX[SUB_API_WINUSB];
+	WinUSBX[SUB_API_LIBUSBK].ResetDevice = mock_reset;
+	WinUSBX[SUB_API_LIBUSB0] = WinUSBX[SUB_API_LIBUSBK];
+	priv->usb_interface[0].sub_api = SUB_API_LIBUSB0;
+	priv->usb_interface[1].sub_api = priv->usb_interface[2].sub_api = SUB_API_LIBUSBK;
+	CHECK(libusb_claim_interface(handle, 2) == LIBUSB_SUCCESS);
+	CHECK(libusb_release_interface(handle, 2) == LIBUSB_SUCCESS);
+	freed_before = frees;
+	CHECK(libusb_reset_device(handle) == LIBUSB_SUCCESS && resets == 1);
+	CHECK(frees == freed_before + 1);
+	reset_result = FALSE;
+	CHECK(libusb_reset_device(handle) == LIBUSB_ERROR_IO && resets == 2);
+	handoff = CreateFileA(available, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(HANDLE_VALID(handoff));
+	CHECK(libusb_reset_device(handle) == LIBUSB_ERROR_BUSY && resets == 2);
+	CloseHandle(handoff);
+	reset_result = TRUE;
+	CHECK(libusb_claim_interface(handle, 1) == LIBUSB_SUCCESS);
+	freed_before = frees;
+	CHECK(libusb_reset_device(handle) == LIBUSB_SUCCESS && resets == 3 && frees == freed_before);
+	CHECK(libusb_release_interface(handle, 1) == LIBUSB_SUCCESS && frees == freed_before + 1);
 
 	freed_before = frees;
 	CHECK(libusb_claim_interface(handle, 2) == LIBUSB_SUCCESS);

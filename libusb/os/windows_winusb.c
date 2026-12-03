@@ -102,7 +102,6 @@ static int composite_submit_bulk_transfer(int sub_api, struct usbi_transfer *itr
 static int composite_submit_iso_transfer(int sub_api, struct usbi_transfer *itransfer);
 static int composite_clear_halt(int sub_api, struct libusb_device_handle *dev_handle, unsigned char endpoint);
 static int composite_cancel_transfer(int sub_api, struct usbi_transfer *itransfer);
-static int composite_reset_device(int sub_api, struct libusb_device_handle *dev_handle);
 static enum libusb_transfer_status composite_copy_transfer_data(int sub_api, struct usbi_transfer *itransfer, DWORD length);
 static int composite_endpoint_supports_raw_io(int sub_api, struct libusb_device_handle* dev_handle, uint8_t endpoint);
 static int composite_endpoint_set_raw_io(int sub_api, struct libusb_device_handle* dev_handle, uint8_t endpoint, int enable);
@@ -2968,8 +2967,13 @@ static int winusb_set_interface_altsetting(struct libusb_device_handle *dev_hand
 
 	r = priv->apib->set_interface_altsetting(SUB_API_NOTSET, dev_handle, iface, altsetting);
 
-	if (r == LIBUSB_SUCCESS)
+	if (r == LIBUSB_SUCCESS) {
+		// The driver has switched. The previous endpoints are no longer valid.
+		safe_free(priv->usb_interface[iface].endpoint);
+		priv->usb_interface[iface].nb_endpoints = 0;
+		priv->usb_interface[iface].current_altsetting = altsetting;
 		r = windows_assign_endpoints(dev_handle, iface, altsetting);
+	}
 
 	usbi_mutex_unlock(&priv->interface_lock);
 
@@ -3275,7 +3279,7 @@ const struct windows_usb_api_backend usb_api_backend[USB_API_MAX] = {
 		composite_set_interface_altsetting,
 		composite_release_interface,
 		composite_clear_halt,
-		composite_reset_device,
+		winusbx_reset_device,
 		composite_submit_bulk_transfer,
 		composite_submit_iso_transfer,
 		composite_submit_control_transfer,
@@ -3636,7 +3640,7 @@ static void winusbx_unref_interface(struct winusb_interface *api, struct libusb_
 	winusbx_close_idle_root(api, dev_handle, root);
 }
 
-static int winusbx_open_root(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
+static int winusbx_open_root(struct winusb_interface *api, struct libusb_device_handle *dev_handle, uint8_t iface)
 {
 	struct libusb_context *ctx = usbi_handle_ctx(dev_handle);
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
@@ -3645,7 +3649,7 @@ static int winusbx_open_root(int sub_api, struct libusb_device_handle *dev_handl
 	char filter_path[] = "\\\\.\\libusb0-0000";
 	char *candidate = NULL, *guid;
 	HDEVINFO info;
-	HANDLE file, filter, api;
+	HANDLE file, filter, winusb_handle;
 	DWORD error, index;
 	int r;
 
@@ -3667,7 +3671,7 @@ static int winusbx_open_root(int sub_api, struct libusb_device_handle *dev_handl
 		}
 	}
 
-	if (!WinUSBX[sub_api].Initialize(file, &api)) {
+	if (!api->Initialize(file, &winusb_handle)) {
 		error = GetLastError();
 		CloseHandle(file);
 		if (error == ERROR_BAD_COMMAND)
@@ -3689,7 +3693,7 @@ static int winusbx_open_root(int sub_api, struct libusb_device_handle *dev_handl
 			filter = windows_open(dev_handle, filter_path, GENERIC_READ | GENERIC_WRITE);
 			if (filter == INVALID_HANDLE_VALUE)
 				continue;
-			if (WinUSBX[sub_api].Initialize(filter, &api)) {
+			if (api->Initialize(filter, &winusb_handle)) {
 				file = filter;
 				free(candidate);
 				pSetupDiDestroyDeviceInfoList(info);
@@ -3700,7 +3704,7 @@ static int winusbx_open_root(int sub_api, struct libusb_device_handle *dev_handl
 	}
 
 	handle_priv->interface_handle[iface].dev_handle = file;
-	handle_priv->interface_handle[iface].api_handle = api;
+	handle_priv->interface_handle[iface].api_handle = winusb_handle;
 	return LIBUSB_SUCCESS;
 }
 
@@ -3721,7 +3725,7 @@ static int winusbx_initialize_interface(int sub_api, struct libusb_device_handle
 	}
 
 	if (!HANDLE_VALID(handle_priv->interface_handle[root].api_handle)) {
-		r = winusbx_open_root(sub_api, dev_handle, root);
+		r = winusbx_open_root(&WinUSBX[sub_api], dev_handle, root);
 		if (r != LIBUSB_SUCCESS)
 			return r;
 	}
@@ -4358,10 +4362,9 @@ static int winusbx_reset_device(int sub_api, struct libusb_device_handle *dev_ha
 {
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
 	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	struct winusb_interface *reset_api[USB_MAXINTERFACES] = { NULL };
 	HANDLE winusb_handle;
-	int i, j;
-
-	CHECK_WINUSBX_AVAILABLE(sub_api);
+	int i, j, open_root = -1, r = LIBUSB_SUCCESS;
 
 	// Reset any available pipe (except control).
 	// priv->usb_interface[].endpoint and .nb_endpoints are written under
@@ -4370,7 +4373,22 @@ static int winusbx_reset_device(int sub_api, struct libusb_device_handle *dev_ha
 	// inconsistent (nb_endpoints, endpoint[]) pair.
 	usbi_mutex_lock(&priv->interface_lock);
 	for (i = 0; i < USB_MAXINTERFACES; i++) {
+		if (priv->usb_interface[i].apib->id != USB_API_WINUSBX)
+			continue;
+		sub_api = priv->apib->id == USB_API_COMPOSITE ? priv->usb_interface[i].sub_api : priv->sub_api;
+		if (sub_api == SUB_API_NOTSET)
+			continue;
+		if (!WinUSBX[sub_api].hDll) {
+			r = LIBUSB_ERROR_ACCESS;
+			goto out;
+		}
 		winusb_handle = handle_priv->interface_handle[i].api_handle;
+		if (sub_api != SUB_API_WINUSB && WinUSBX[sub_api].ResetDevice &&
+				priv->usb_interface[i].path && winusbx_function_root(priv, (uint8_t)i) == i) {
+			reset_api[i] = &WinUSBX[sub_api];
+			if (open_root < 0 && HANDLE_VALID(winusb_handle))
+				open_root = i;
+		}
 		if (HANDLE_VALID(winusb_handle)) {
 			for (j = 0; j < priv->usb_interface[i].nb_endpoints; j++) {
 				usbi_dbg(usbi_handle_ctx(dev_handle), "resetting ep %02X", priv->usb_interface[i].endpoint[j]);
@@ -4390,16 +4408,24 @@ static int winusbx_reset_device(int sub_api, struct libusb_device_handle *dev_ha
 			}
 		}
 	}
-	usbi_mutex_unlock(&priv->interface_lock);
-
-	// libusbK & libusb0 have the ability to issue an actual device reset
-	if ((sub_api != SUB_API_WINUSB) && (WinUSBX[sub_api].ResetDevice != NULL)) {
-		winusb_handle = handle_priv->interface_handle[0].api_handle;
-		if (HANDLE_VALID(winusb_handle))
-			WinUSBX[sub_api].ResetDevice(winusb_handle);
+	// Issue one device reset. Prefer an open root, then try accessible roots.
+	for (i = open_root >= 0 ? open_root : 0; i < USB_MAXINTERFACES; i++) {
+		if (!reset_api[i])
+			continue;
+		if (!HANDLE_VALID(handle_priv->interface_handle[i].api_handle)) {
+			r = winusbx_open_root(reset_api[i], dev_handle, (uint8_t)i);
+			if (r != LIBUSB_SUCCESS)
+				continue;
+		}
+		r = reset_api[i]->ResetDevice(handle_priv->interface_handle[i].api_handle) ?
+			LIBUSB_SUCCESS : LIBUSB_ERROR_IO;
+		winusbx_close_idle_root(reset_api[i], dev_handle, (uint8_t)i);
+		break;
 	}
 
-	return LIBUSB_SUCCESS;
+out:
+	usbi_mutex_unlock(&priv->interface_lock);
+	return r;
 }
 
 static enum libusb_transfer_status winusbx_copy_transfer_data(int sub_api, struct usbi_transfer *itransfer, DWORD length)
@@ -5941,34 +5967,6 @@ static int composite_cancel_transfer(int sub_api, struct usbi_transfer *itransfe
 
 	return priv->usb_interface[current_interface].apib->
 		cancel_transfer(priv->usb_interface[current_interface].sub_api, itransfer);
-}
-
-static int composite_reset_device(int sub_api, struct libusb_device_handle *dev_handle)
-{
-	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
-	int i, r;
-	bool available[SUB_API_MAX];
-
-	UNUSED(sub_api);
-
-	for (i = 0; i < SUB_API_MAX; i++)
-		available[i] = false;
-
-	for (i = 0; i < USB_MAXINTERFACES; i++) {
-		if ((priv->usb_interface[i].apib->id == USB_API_WINUSBX)
-				&& (priv->usb_interface[i].sub_api != SUB_API_NOTSET))
-			available[priv->usb_interface[i].sub_api] = true;
-	}
-
-	for (i = 0; i < SUB_API_MAX; i++) {
-		if (available[i]) {
-			r = usb_api_backend[USB_API_WINUSBX].reset_device(i, dev_handle);
-			if (r != LIBUSB_SUCCESS)
-				return r;
-		}
-	}
-
-	return LIBUSB_SUCCESS;
 }
 
 static enum libusb_transfer_status composite_copy_transfer_data(int sub_api, struct usbi_transfer *itransfer, DWORD length)
