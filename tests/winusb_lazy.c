@@ -1,456 +1,223 @@
-/* -*- Mode: C; indent-tabs-mode:t ; c-basic-offset:4 -*- */
-/*
- * Regression tests for the WinUSB lazy-open ownership decisions.
- *
- * These run the functions in libusb/os/winusb_iface_ref.h, which
- * windows_winusb.c calls on the submit, completion, claim, and dispatch
- * paths. No Windows device or driver is required.
- *
- *   make winusb_lazy && ./winusb_lazy
- *
- * SPDX-License-Identifier: LGPL-2.1-or-later
- */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* Test the Windows backend with real file handles and a mock WinUSB driver. */
+#include "../libusb/os/windows_winusb.c"
 
-#include <stdio.h>
-#include <string.h>
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 
-#include "os/winusb_iface_ref.h"
+static int root, child;
+static unsigned int opens, frees;
+static HANDLE last_control;
+static DWORD control_error = ERROR_IO_PENDING;
 
-static int failures;
-
-static void expect(int cond, const char *name)
+static BOOL WINAPI mock_initialize(HANDLE file, PWINUSB_INTERFACE_HANDLE api)
 {
-	if (!cond) {
-		fprintf(stderr, "FAIL %s\n", name);
-		failures++;
-	}
+	CHECK(HANDLE_VALID(file));
+	opens++;
+	*api = &root;
+	return TRUE;
 }
 
-/* --- simulated device, using the same decisions as the backend --- */
-
-#define SIM_N	4
-#define API_WINUSB	3
-
-struct sim_iface {
-	int api;
-	bool api_open;
-	bool dev_open;
-	bool parent_only;
-	int auto_users;
-	bool claimed;
-	int root;
-};
-
-struct sim_xfer {
-	int iface;
-	bool release;
-};
-
-static bool sim_open(const struct sim_iface *iface)
+static BOOL WINAPI mock_associated(HANDLE parent, UCHAR index, PWINUSB_INTERFACE_HANDLE api)
 {
-	return iface->api_open && iface->dev_open;
+	CHECK(parent == &root && index == 0);
+	*api = &child;
+	return TRUE;
 }
 
-static void sim_close_root(struct sim_iface *ifaces, int root)
+static BOOL WINAPI mock_free(HANDLE api)
 {
-	bool child_open = false;
-	int i;
-
-	for (i = 0; i < SIM_N; i++) {
-		if ((i != root) && (ifaces[i].root == root) && ifaces[i].api_open)
-			child_open = true;
-	}
-	if (winusb_root_stays_open(ifaces[root].api_open, ifaces[root].parent_only, child_open))
-		return;
-	ifaces[root].api_open = false;
-	ifaces[root].dev_open = false;
-	ifaces[root].parent_only = false;
-	ifaces[root].auto_users = 0;
+	CHECK(api == &root || api == &child);
+	frees++;
+	return TRUE;
 }
 
-static void sim_free_interface(struct sim_iface *ifaces, int iface)
+static BOOL WINAPI mock_control(HANDLE api, WINUSB_SETUP_PACKET setup, PUCHAR buffer,
+	ULONG length, PULONG transferred, LPOVERLAPPED overlapped)
 {
-	int root = ifaces[iface].root;
-
-	if (iface == root) {
-		ifaces[iface].parent_only = true;
-	} else {
-		ifaces[iface].api_open = false;
-		ifaces[iface].dev_open = false;
-		ifaces[iface].claimed = false;
-	}
-	sim_close_root(ifaces, root);
+	UNUSED(setup); UNUSED(buffer); UNUSED(length); UNUSED(transferred); UNUSED(overlapped);
+	last_control = api;
+	SetLastError(control_error);
+	return FALSE;
 }
 
-/* Mirrors auto_initialize() + the transfer flag it records. */
-static int sim_submit(struct sim_iface *ifaces, struct sim_xfer *xfer, int requested)
+static BOOL WINAPI mock_policy(HANDLE api, UCHAR endpoint, ULONG policy, ULONG length, PVOID value)
 {
-	int i;
-	int chosen = -1;
-	bool opened_now = false;
-	bool exact = (requested >= 0);
-
-	xfer->iface = -1;
-	xfer->release = false;
-
-	if (exact) {
-		if ((requested >= SIM_N) || (ifaces[requested].api != API_WINUSB))
-			return -1;
-	} else {
-		for (i = 0; i < SIM_N; i++) {
-			if ((ifaces[i].api == API_WINUSB) && sim_open(&ifaces[i])) {
-				chosen = i;
-				break;
-			}
-		}
-	}
-
-	if (chosen < 0) {
-		int first = exact ? requested : 0;
-		int last = exact ? requested + 1 : SIM_N;
-
-		for (i = first; i < last; i++) {
-			if (ifaces[i].api != API_WINUSB)
-				continue;
-			opened_now = !sim_open(&ifaces[i]);
-			if (opened_now) {
-				ifaces[i].api_open = true;
-				ifaces[i].dev_open = true;
-				ifaces[i].parent_only = false;
-			}
-			chosen = i;
-			break;
-		}
-	}
-	if (chosen < 0)
-		return -1;
-
-	xfer->iface = chosen;
-	if (winusb_auto_should_acquire(opened_now, ifaces[chosen].parent_only, ifaces[chosen].auto_users)) {
-		ifaces[chosen].parent_only = false;
-		ifaces[chosen].auto_users++;
-		xfer->release = true;
-	}
-	return 0;
+	UNUSED(api); UNUSED(endpoint); UNUSED(policy); UNUSED(length); UNUSED(value);
+	return TRUE;
 }
 
-/* Mirrors auto_deinitialize(), used for both completion and submit failure. */
-static void sim_complete(struct sim_iface *ifaces, struct sim_xfer *xfer)
+static struct usbi_transfer *control(struct libusb_device_handle *handle, uint8_t recipient, uint16_t index)
 {
-	struct sim_iface *iface;
-
-	if (!xfer->release)
-		return;
-	xfer->release = false;
-	iface = &ifaces[xfer->iface];
-	if (iface->auto_users <= 0)
-		return;
-	iface->auto_users--;
-	if ((iface->auto_users == 0) && !iface->claimed)
-		sim_free_interface(ifaces, xfer->iface);
+	struct libusb_transfer *transfer = libusb_alloc_transfer(0);
+	unsigned char *buffer = calloc(1, LIBUSB_CONTROL_SETUP_SIZE + 2);
+	CHECK(transfer && buffer);
+	libusb_fill_control_setup(buffer, LIBUSB_ENDPOINT_IN | recipient, LIBUSB_REQUEST_GET_STATUS, 0, index, 2);
+	libusb_fill_control_transfer(transfer, handle, buffer, NULL, NULL, 0);
+	transfer->flags = LIBUSB_TRANSFER_FREE_BUFFER;
+	return usbi_libusb_transfer_to_usbi_transfer(transfer);
 }
 
-static void test_acquire_rules(void)
+static void finish(struct usbi_transfer *transfer)
 {
-	expect(winusb_auto_should_acquire(true, false, 0), "just opened takes a use");
-	expect(winusb_auto_should_acquire(false, false, 1), "second transfer joins an automatic user");
-	expect(winusb_auto_should_acquire(false, true, 0), "parent_only root takes a use");
-	expect(!winusb_auto_should_acquire(false, false, 0), "explicit claim takes no use");
-}
-
-static void test_overlapping_transfers(void)
-{
-	struct sim_iface ifaces[SIM_N];
-	struct sim_xfer first, second;
-
-	memset(ifaces, 0, sizeof(ifaces));
-	ifaces[1].api = API_WINUSB;
-	ifaces[1].root = 1;
-
-	expect(sim_submit(ifaces, &first, 1) == 0, "first submit");
-	expect(sim_submit(ifaces, &second, 1) == 0, "second submit");
-	expect(ifaces[1].auto_users == 2, "both transfers hold the interface");
-	expect(first.release && second.release, "each transfer recorded its use");
-
-	sim_complete(ifaces, &first);
-	expect(sim_open(&ifaces[1]), "first completion leaves the second transfer's handle open");
-	expect(ifaces[1].auto_users == 1, "one automatic user remains");
-
-	sim_complete(ifaces, &second);
-	expect(!sim_open(&ifaces[1]), "last completion closes the function");
-	expect(ifaces[1].auto_users == 0, "no automatic user remains");
-}
-
-static void test_single_transfer_closes(void)
-{
-	struct sim_iface ifaces[SIM_N];
-	struct sim_xfer xfer;
-
-	memset(ifaces, 0, sizeof(ifaces));
-	ifaces[1].api = API_WINUSB;
-	ifaces[1].root = 1;
-
-	expect(sim_submit(ifaces, &xfer, 1) == 0, "single submit");
-	expect(ifaces[1].auto_users == 1, "single transfer holds a use");
-	sim_complete(ifaces, &xfer);
-	expect(!sim_open(&ifaces[1]), "single completion closes the function");
-}
-
-static void test_submit_failure_releases(void)
-{
-	struct sim_iface ifaces[SIM_N];
-	struct sim_xfer xfer;
-
-	memset(ifaces, 0, sizeof(ifaces));
-	ifaces[0].api = API_WINUSB;
-	ifaces[0].root = 0;
-
-	expect(sim_submit(ifaces, &xfer, 0) == 0, "submit before driver rejects");
-	/* Submission failure calls the same release as completion. */
-	sim_complete(ifaces, &xfer);
-	expect(!sim_open(&ifaces[0]), "failed submission releases the function");
-}
-
-static void test_claimed_interface_is_not_acquired(void)
-{
-	struct sim_iface ifaces[SIM_N];
-	struct sim_xfer xfer;
-
-	memset(ifaces, 0, sizeof(ifaces));
-	ifaces[0].api = API_WINUSB;
-	ifaces[0].api_open = true;
-	ifaces[0].dev_open = true;
-	ifaces[0].claimed = true;
-	ifaces[0].root = 0;
-
-	expect(sim_submit(ifaces, &xfer, 0) == 0, "control on a claimed interface");
-	expect(!xfer.release, "claimed interface records no automatic use");
-	expect(ifaces[0].auto_users == 0, "claim count stays zero");
-	sim_complete(ifaces, &xfer);
-	expect(sim_open(&ifaces[0]) && ifaces[0].claimed, "completion does not release the claim");
-}
-
-static void test_parent_only_survives_child_release(void)
-{
-	struct sim_iface ifaces[SIM_N];
-	struct sim_xfer xfer;
-
-	memset(ifaces, 0, sizeof(ifaces));
-	/* IAD root kept only because interface 1 is claimed. */
-	ifaces[0].api = API_WINUSB;
-	ifaces[0].api_open = true;
-	ifaces[0].dev_open = true;
-	ifaces[0].parent_only = true;
-	ifaces[0].root = 0;
-	ifaces[1].api = API_WINUSB;
-	ifaces[1].api_open = true;
-	ifaces[1].dev_open = true;
-	ifaces[1].claimed = true;
-	ifaces[1].root = 0;
-
-	expect(sim_submit(ifaces, &xfer, 0) == 0, "control uses the parent_only root");
-	expect(xfer.release, "parent_only root records a use");
-	expect(!ifaces[0].parent_only, "the control transfer is a direct user");
-	expect(ifaces[0].auto_users == 1, "root has one automatic user");
-
-	/* Last child released while the control transfer is still pending. */
-	ifaces[1].claimed = false;
-	sim_free_interface(ifaces, 1);
-	expect(sim_open(&ifaces[0]), "releasing the last child keeps the root the transfer uses");
-
-	sim_complete(ifaces, &xfer);
-	expect(!sim_open(&ifaces[0]), "completing the transfer then closes the idle root");
-}
-
-static void test_device_recipient_joins_open_interface(void)
-{
-	struct sim_iface ifaces[SIM_N];
-	struct sim_xfer first, second;
-
-	memset(ifaces, 0, sizeof(ifaces));
-	ifaces[0].api = API_WINUSB;
-	ifaces[0].root = 0;
-	ifaces[1].api = API_WINUSB;
-	ifaces[1].root = 1;
-
-	expect(sim_submit(ifaces, &first, -1) == 0, "device recipient opens the first interface");
-	expect(first.iface == 0, "scan selects interface 0");
-	expect(sim_submit(ifaces, &second, -1) == 0, "second device recipient");
-	expect(second.iface == 0, "second transfer joins interface 0");
-	expect(!sim_open(&ifaces[1]), "interface 1 stays closed");
-	expect(ifaces[0].auto_users == 2, "both device recipients hold interface 0");
-
-	sim_complete(ifaces, &first);
-	expect(sim_open(&ifaces[0]), "one device recipient still in flight");
-	sim_complete(ifaces, &second);
-	expect(!sim_open(&ifaces[0]), "both device recipients finished");
-}
-
-static void test_root_stays_open(void)
-{
-	expect(winusb_root_stays_open(true, false, false), "direct user keeps the root");
-	expect(winusb_root_stays_open(true, true, true), "a child keeps a parent_only root");
-	expect(!winusb_root_stays_open(true, true, false), "idle parent_only root can close");
-	expect(!winusb_root_stays_open(false, false, false), "failed open with only a file handle can close");
-}
-
-static void test_claim_rollback(void)
-{
-	struct winusb_claim_rollback rollback;
-
-	rollback = winusb_claim_rollback(false, true);
-	expect(rollback.free_interface && rollback.release_driver_claim,
-		"fresh claim rolls back the driver claim and the function");
-
-	rollback = winusb_claim_rollback(true, true);
-	expect(!rollback.free_interface && rollback.release_driver_claim,
-		"existing user keeps the function and drops only this driver claim");
-
-	rollback = winusb_claim_rollback(false, false);
-	expect(rollback.free_interface && !rollback.release_driver_claim,
-		"fresh claim without a driver claim still frees the function");
-
-	/* Sibling still open: freeing the failed interface must not look idle. */
-	expect(winusb_root_stays_open(true, true, true),
-		"a sibling keeps the parent after the failed interface is freed");
-}
-
-static void test_endpoint_table(void)
-{
-	uint8_t original[2] = {0x81, 0x01};
-	uint8_t replacement[1] = {0x82};
-	uint8_t *slot;
-	uint8_t *previous = NULL;
-	int8_t nb = 2;
-	int8_t previous_nb = -1;
-	uint8_t *unchanged;
-
-	slot = (uint8_t *)malloc(2);
-	expect(slot != NULL, "allocate original table");
-	if (slot == NULL)
-		return;
-	memcpy(slot, original, 2);
-	unchanged = slot;
-
-	expect(winusb_endpoint_table_replace(&slot, &nb, &previous, &previous_nb, NULL, 1) == -1,
-		"missing source does not replace");
-	expect(slot == unchanged, "failed replace keeps the pointer");
-	expect(slot[0] == 0x81 && slot[1] == 0x01, "failed replace keeps the bytes");
-	expect(nb == 2, "failed replace keeps the length");
-
-	expect(winusb_endpoint_table_replace(&slot, &nb, &previous, &previous_nb, replacement, 1) == 0,
-		"replace allocates the new table");
-	expect(slot != previous, "new table is a different buffer");
-	expect(previous[0] == 0x81 && previous[1] == 0x01, "old table is still intact");
-	expect(slot[0] == 0x82 && nb == 1, "new table is installed");
-
-	winusb_endpoint_table_abort(&slot, &nb, previous, previous_nb);
-	expect(slot == previous, "abort restores the old table");
-	expect(slot[0] == 0x81 && slot[1] == 0x01 && nb == 2, "abort restores the old bytes");
-
-	expect(winusb_endpoint_table_replace(&slot, &nb, &previous, &previous_nb, replacement, 1) == 0,
-		"replace again");
-	winusb_endpoint_table_commit(previous);
-	expect(slot[0] == 0x82 && nb == 1, "commit keeps the new table");
-	free(slot);
-
-	slot = NULL;
-	nb = 0;
-	expect(winusb_endpoint_table_replace(&slot, &nb, &previous, &previous_nb, NULL, 0) == 0,
-		"empty interface installs an empty table");
-	expect(slot == NULL && nb == 0, "empty table has no buffer");
-	winusb_endpoint_table_commit(previous);
-}
-
-struct endpoint_map {
-	uint8_t address;
-	int iface;
-	int calls;
-};
-
-static int lookup_endpoint(void *ctx, uint8_t endpoint)
-{
-	struct endpoint_map *map = (struct endpoint_map *)ctx;
-
-	map->calls++;
-	if (endpoint == map->address)
-		return map->iface;
-	return -1;
-}
-
-/* What composite_submit_control_transfer does once the target is known. */
-static int dispatch_targeted(struct winusb_ctrl_select_result sel, int *used_iface, int backend_status)
-{
-	if (!winusb_ctrl_is_targeted(sel.kind)) {
-		*used_iface = 0; /* scan falls back to the first interface */
-		return 0;
-	}
-	if (sel.kind == WINUSB_CTRL_NOT_FOUND)
-		return -5;
-	*used_iface = sel.interface_number;
-	return backend_status; /* no second backend */
-}
-
-static void test_control_routing(void)
-{
-	struct endpoint_map map;
-	struct winusb_ctrl_select_result sel;
-	int used = -1;
-
-	memset(&map, 0, sizeof(map));
-	map.address = 0x82;
-	map.iface = 1;
-
-	sel = winusb_ctrl_select_interface(0x80, 0, lookup_endpoint, &map);
-	expect(sel.kind == WINUSB_CTRL_ANY && !winusb_ctrl_is_targeted(sel.kind),
-		"device recipient may scan");
-	expect(map.calls == 0, "device recipient does not look up an endpoint");
-
-	sel = winusb_ctrl_select_interface(0x81, 1, lookup_endpoint, &map);
-	expect(sel.kind == WINUSB_CTRL_EXACT && sel.interface_number == 1,
-		"interface recipient keeps wIndex");
-	expect(map.calls == 0, "interface recipient does not look up an endpoint");
-
-	sel = winusb_ctrl_select_interface(0x82, 0x0082, lookup_endpoint, &map);
-	expect(sel.kind == WINUSB_CTRL_EXACT && sel.interface_number == 1,
-		"endpoint 0x82 selects interface 1");
-	expect(map.calls == 1, "endpoint recipient looks up once");
-
-	used = -1;
-	expect(dispatch_targeted(sel, &used, -7) == -7, "targeted failure is returned");
-	expect(used == 1, "targeted failure does not fall back to interface 0");
-
-	map.calls = 0;
-	sel = winusb_ctrl_select_interface(0x82, 0x0083, lookup_endpoint, &map);
-	expect(sel.kind == WINUSB_CTRL_NOT_FOUND, "unknown endpoint is not scanned");
-	used = 99;
-	expect(dispatch_targeted(sel, &used, 0) == -5, "missing endpoint returns not found");
-	expect(used == 99, "missing endpoint does not select an interface");
-
-	sel = winusb_ctrl_select_interface(0x80, 0, lookup_endpoint, &map);
-	used = -1;
-	expect(dispatch_targeted(sel, &used, 0) == 0 && used == 0,
-		"device recipient still scans");
+	winusb_clear_transfer_priv(transfer);
+	libusb_free_transfer(usbi_transfer_to_libusb_transfer(transfer));
 }
 
 int main(void)
 {
-	test_acquire_rules();
-	test_overlapping_transfers();
-	test_single_transfer_closes();
-	test_submit_failure_releases();
-	test_claimed_interface_is_not_acquired();
-	test_parent_only_survives_child_release();
-	test_device_recipient_joins_open_interface();
-	test_root_stays_open();
-	test_claim_rollback();
-	test_endpoint_table();
-	test_control_routing();
+	unsigned char config[] = {
+		9, LIBUSB_DT_CONFIG, 43, 0, 3, 1, 0, 0x80, 50,
+		9, LIBUSB_DT_INTERFACE, 0, 0, 0, 0xff, 0, 0, 0,
+		9, LIBUSB_DT_INTERFACE, 1, 0, 0, 0xff, 0, 0, 0,
+		9, LIBUSB_DT_INTERFACE, 2, 0, 1, 0xff, 0, 0, 0,
+		7, LIBUSB_DT_ENDPOINT, 0x82, LIBUSB_TRANSFER_TYPE_BULK, 64, 0, 0
+	};
+	PUSB_CONFIGURATION_DESCRIPTOR descriptor = (PUSB_CONFIGURATION_DESCRIPTOR)config;
+	char dir[MAX_PATH], busy[MAX_PATH], available[MAX_PATH];
+	struct libusb_context *ctx = calloc(1, PTR_ALIGN(sizeof(*ctx)) + sizeof(struct windows_context_priv));
+	struct libusb_device *dev = calloc(1, PTR_ALIGN(sizeof(*dev)) + sizeof(struct winusb_device_priv));
+	size_t handle_size = PTR_ALIGN(sizeof(struct libusb_device_handle)) + sizeof(struct windows_device_handle_priv);
+	struct libusb_device_handle *handle = calloc(1, handle_size + 128);
+	struct windows_context_priv *context;
+	struct winusb_device_priv *priv;
+	struct usbi_transfer *first, *second;
+	HANDLE owner, handoff;
+	unsigned int freed_before;
+	int i;
 
-	if (failures != 0) {
-		fprintf(stderr, "%d failure(s)\n", failures);
-		return 1;
+	CHECK(ctx && dev && handle);
+	memset((unsigned char *)handle + handle_size, 0xa5, 128);
+	context = usbi_get_context_priv(ctx);
+	context->backend = &winusb_backend;
+	context->completion_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+	CHECK(context->completion_port);
+	dev->ctx = ctx;
+	dev->device_descriptor.bNumConfigurations = 1;
+	usbi_atomic_store(&dev->attached, 1);
+	handle->dev = dev;
+	usbi_mutex_init(&handle->lock);
+	list_init(&((struct windows_device_handle_priv *)usbi_get_device_handle_priv(handle))->active_transfers);
+	priv = winusb_device_priv_init(dev);
+	priv->apib = &usb_api_backend[USB_API_COMPOSITE];
+	priv->active_config = 1;
+	priv->config_descriptor = &descriptor;
+	for (i = 0; i < 3; i++) {
+		priv->usb_interface[i].apib = &usb_api_backend[USB_API_WINUSBX];
+		priv->usb_interface[i].sub_api = SUB_API_WINUSB;
+		if (i > 0) {
+			priv->usb_interface[i].first_associated_interface = 1;
+			priv->usb_interface[i].num_associated_interfaces = 2;
+		}
 	}
-	printf("winusb_lazy: ok\n");
+	WinUSBX[SUB_API_WINUSB].hDll = (HMODULE)&root;
+	WinUSBX[SUB_API_WINUSB].Initialize = mock_initialize;
+	WinUSBX[SUB_API_WINUSB].GetAssociatedInterface = mock_associated;
+	WinUSBX[SUB_API_WINUSB].Free = mock_free;
+	WinUSBX[SUB_API_WINUSB].ControlTransfer = mock_control;
+	WinUSBX[SUB_API_WINUSB].SetPipePolicy = mock_policy;
+
+	CHECK(GetTempPathA(sizeof(dir), dir) > 0);
+	CHECK(GetTempFileNameA(dir, "usb", 0, busy));
+	CHECK(GetTempFileNameA(dir, "usb", 0, available));
+	priv->usb_interface[0].path = busy;
+	priv->usb_interface[1].path = available;
+	owner = CreateFileA(busy, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(HANDLE_VALID(owner));
+	CHECK(winusb_open(handle) == LIBUSB_SUCCESS && opens == 0);
+	CHECK(libusb_claim_interface(handle, 0) == LIBUSB_ERROR_BUSY);
+
+	// Device control on a free function, then an independent explicit claim and release.
+	first = control(handle, LIBUSB_RECIPIENT_DEVICE, 0);
+	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && last_control == &root);
+	priv->active_config = 0;
+	CHECK(libusb_claim_interface(handle, 1) == LIBUSB_ERROR_NOT_FOUND && frees == 0);
+	priv->active_config = 1;
+	CHECK(libusb_claim_interface(handle, 1) == LIBUSB_SUCCESS);
+	CHECK(libusb_release_interface(handle, 1) == LIBUSB_SUCCESS);
+	second = control(handle, LIBUSB_RECIPIENT_ENDPOINT, 0);
+	CHECK(winusb_submit_transfer(second) == LIBUSB_SUCCESS && last_control == &root);
+	finish(first);
+	CHECK(opens == 1 && frees == 0);
+	finish(second);
+	CHECK(frees == 1);
+	handoff = CreateFileA(available, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(HANDLE_VALID(handoff));
+	CloseHandle(handoff);
+
+	// The child has no device path. Both recipients must use its associated handle.
+	first = control(handle, LIBUSB_RECIPIENT_INTERFACE, 2);
+	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && last_control == &child);
+	second = control(handle, LIBUSB_RECIPIENT_ENDPOINT, 0x82);
+	CHECK(winusb_submit_transfer(second) == LIBUSB_SUCCESS && last_control == &child);
+	CHECK(libusb_claim_interface(handle, 1) == LIBUSB_SUCCESS);
+	finish(first);
+	finish(second);
+	CHECK(opens == 2 && frees == 2);
+	CHECK(libusb_release_interface(handle, 1) == LIBUSB_SUCCESS && frees == 3);
+
+	// The normal submission error path releases its reference without a callback.
+	control_error = ERROR_GEN_FAILURE;
+	first = control(handle, LIBUSB_RECIPIENT_INTERFACE, 2);
+	CHECK(usbi_backend.submit_transfer(first) == LIBUSB_ERROR_IO && frees == 5);
+	libusb_free_transfer(usbi_transfer_to_libusb_transfer(first));
+	first = control(handle, LIBUSB_RECIPIENT_ENDPOINT, 0x83);
+	CHECK(usbi_backend.submit_transfer(first) == LIBUSB_ERROR_NOT_FOUND && opens == 3);
+	libusb_free_transfer(usbi_transfer_to_libusb_transfer(first));
+
+	// Descriptor interface numbers must fit the backend's interface arrays.
+	for (i = USB_MAXINTERFACES; i <= 40; i += 8) {
+		config[29] = (unsigned char)i;
+		first = control(handle, LIBUSB_RECIPIENT_ENDPOINT, 0x82);
+		CHECK(usbi_backend.submit_transfer(first) == LIBUSB_ERROR_NOT_FOUND && opens == 3);
+		libusb_free_transfer(usbi_transfer_to_libusb_transfer(first));
+	}
+	config[29] = 2;
+	control_error = ERROR_IO_PENDING;
+	first = control(handle, LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_INTERFACE, 5);
+	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && last_control == &root);
+	finish(first);
+
+	// A high interface with an IN endpoint must not write outside the handle.
+	config[29] = USB_MAXINTERFACES - 1;
+	priv->usb_interface[USB_MAXINTERFACES - 1].apib = &usb_api_backend[USB_API_WINUSBX];
+	priv->usb_interface[USB_MAXINTERFACES - 1].sub_api = SUB_API_WINUSB;
+	priv->usb_interface[USB_MAXINTERFACES - 1].path = available;
+	CHECK(libusb_claim_interface(handle, USB_MAXINTERFACES - 1) == LIBUSB_SUCCESS);
+	for (i = 0; i < 128; i++)
+		CHECK(((unsigned char *)handle)[handle_size + i] == 0xa5);
+	CHECK(libusb_release_interface(handle, USB_MAXINTERFACES - 1) == LIBUSB_SUCCESS);
+	config[29] = 2;
+	priv->usb_interface[USB_MAXINTERFACES - 1].path = NULL;
+
+	// A rejected configuration request drops its use before trying libusb0.
+	CloseHandle(owner);
+	WinUSBX[SUB_API_LIBUSB0] = WinUSBX[SUB_API_WINUSB];
+	priv->usb_interface[1].sub_api = SUB_API_LIBUSB0;
+	first = control(handle, LIBUSB_RECIPIENT_DEVICE, 0);
+	((WINUSB_SETUP_PACKET *)usbi_transfer_to_libusb_transfer(first)->buffer)->Request = LIBUSB_REQUEST_SET_CONFIGURATION;
+	((WINUSB_SETUP_PACKET *)usbi_transfer_to_libusb_transfer(first)->buffer)->Value = 2;
+	freed_before = frees;
+	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS);
+	CHECK(get_winusb_transfer_priv(first)->control_api == &WinUSBX[SUB_API_LIBUSB0]);
+	CHECK(frees == freed_before + 1);
+	finish(first);
+	CHECK(frees == freed_before + 2);
+	priv->usb_interface[1].sub_api = SUB_API_WINUSB;
+
+	freed_before = frees;
+	CHECK(libusb_claim_interface(handle, 2) == LIBUSB_SUCCESS);
+	winusb_close(handle);
+	CHECK(frees == freed_before + 2);
+	CHECK(DeleteFileA(available));
+	CHECK(DeleteFileA(busy));
+	free(priv->usb_interface[1].endpoint);
+	free(priv->usb_interface[2].endpoint);
+	free(priv->usb_interface[USB_MAXINTERFACES - 1].endpoint);
+	usbi_mutex_destroy(&priv->interface_lock);
+	usbi_mutex_destroy(&handle->lock);
+	CloseHandle(context->completion_port);
+	free(handle);
+	free(dev);
+	free(ctx);
 	return 0;
 }

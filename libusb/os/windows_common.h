@@ -273,7 +273,7 @@ struct winusb_device_priv {
 		char *path; // each interface needs a device interface path,
 		const struct windows_usb_api_backend *apib; // an API backend (multiple drivers support),
 		int sub_api;
-		int8_t nb_endpoints; // and a set of endpoint addresses (USB_MAXENDPOINTS)
+		uint8_t nb_endpoints; // and a set of endpoint addresses (USB_MAXENDPOINTS)
 		uint8_t *endpoint;
 		int current_altsetting;
 		bool restricted_functionality;  // indicates if the interface functionality is restricted
@@ -306,10 +306,9 @@ struct winusb_device_handle_priv {
 	struct {
 		HANDLE dev_handle; // WinUSB needs an extra handle for the file
 		HANDLE api_handle; // used by the API to communicate with the device
-		bool parent_only; // api_handle is only kept for the associated interfaces derived from it
+		unsigned int users; // one per explicit WinUSB claim or pending control transfer
 		uint8_t zlp[USB_MAXENDPOINTS]; // Current per-endpoint SHORT_PACKET_TERMINATE status (enum WINUSB_ZLP)
 	} interface_handle[USB_MAXINTERFACES];
-	int autoinit_count[USB_MAXINTERFACES]; // pending automatic control transfers
 };
 
 struct usbdk_transfer_priv {
@@ -320,7 +319,7 @@ struct usbdk_transfer_priv {
 
 struct winusb_transfer_priv {
 	uint8_t interface_number;
-	bool autoinit_release; // this transfer holds one autoinit_count use
+	struct winusb_interface *control_api; // owns one use of interface_number until completion
 
 	uint8_t *hid_buffer; // 1 byte extended data buffer, required for HID
 	uint8_t *hid_dest;   // transfer buffer destination, required for HID
@@ -358,8 +357,6 @@ struct windows_backend {
 		uint8_t bConfigurationValue, void **buffer);
 	int (*get_configuration)(struct libusb_device_handle *dev_handle, uint8_t *config);
 	int (*set_configuration)(struct libusb_device_handle *dev_handle, uint8_t config);
-	int (*initialize_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
-	int (*deinitialize_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*claim_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*release_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*set_interface_altsetting)(struct libusb_device_handle *dev_handle,
