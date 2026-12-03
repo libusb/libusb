@@ -23,6 +23,9 @@ set_option_SOURCES = set_option.c testlib.c
 init_context_SOURCES = init_context.c testlib.c
 macos_SOURCES = macos.c testlib.c
 testcore_SOURCES = testcore.c
+winusb_lazy_SOURCES = winusb_lazy.c
+winusb_lazy_LDADD =
+winusb_lazy_LDFLAGS =
 
 stress_mt_CFLAGS = $(AM_CFLAGS) $(THREAD_CFLAGS)
 stress_mt_LDADD = $(LDADD) $(THREAD_LIBS)
@@ -42,11 +45,11 @@ testcore_LDFLAGS += ${AM_LDFLAGS} -s PROXY_TO_PTHREAD -s EXIT_RUNTIME
 endif
 
 noinst_HEADERS = libusb_testlib.h
-noinst_PROGRAMS = stress stress_mt set_option init_context testcore
+noinst_PROGRAMS = stress stress_mt set_option init_context testcore winusb_lazy
 
 # testcore is an intentionally long-running stress test. CI sets
 # --enable-testcore on master and for explicitly labelled pull requests.
-TESTS = stress stress_mt set_option init_context
+TESTS = stress stress_mt set_option init_context winusb_lazy
 if RUN_TESTCORE
 TESTS += testcore
 endif

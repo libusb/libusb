@@ -309,7 +309,7 @@ struct winusb_device_handle_priv {
 		bool parent_only; // api_handle is only kept for the associated interfaces derived from it
 		uint8_t zlp[USB_MAXENDPOINTS]; // Current per-endpoint SHORT_PACKET_TERMINATE status (enum WINUSB_ZLP)
 	} interface_handle[USB_MAXINTERFACES];
-	int autoinit_count[USB_MAXINTERFACES]; // For auto-deinitialization
+	int autoinit_count[USB_MAXINTERFACES]; // pending automatic control transfers
 };
 
 struct usbdk_transfer_priv {
@@ -320,6 +320,7 @@ struct usbdk_transfer_priv {
 
 struct winusb_transfer_priv {
 	uint8_t interface_number;
+	bool autoinit_release; // this transfer holds one autoinit_count use
 
 	uint8_t *hid_buffer; // 1 byte extended data buffer, required for HID
 	uint8_t *hid_dest;   // transfer buffer destination, required for HID
