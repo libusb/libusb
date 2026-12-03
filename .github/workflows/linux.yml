@@ -42,7 +42,7 @@ jobs:
       - name: bootstrap
         run: ./bootstrap.sh
 
-      - name: build libusb with C23
+      - name: build libusb and tests with C23
         env:
           CC: gcc
           CFLAGS: -std=c23
@@ -50,8 +50,9 @@ jobs:
           gcc --version
           mkdir build-c23
           cd build-c23 || exit 1
-          ../configure --disable-udev
-          make -j"$(nproc)"
+          ../configure --disable-udev --enable-tests-build
+          # Build check-only test programs without running USB tests in the container.
+          make -j"$(nproc)" check TESTS=
 
   build:
     runs-on: ubuntu-latest
