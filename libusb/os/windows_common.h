@@ -273,7 +273,7 @@ struct winusb_device_priv {
 		char *path; // each interface needs a device interface path,
 		const struct windows_usb_api_backend *apib; // an API backend (multiple drivers support),
 		int sub_api;
-		int8_t nb_endpoints; // and a set of endpoint addresses (USB_MAXENDPOINTS)
+		uint8_t nb_endpoints; // and a set of endpoint addresses (USB_MAXENDPOINTS)
 		uint8_t *endpoint;
 		int current_altsetting;
 		bool restricted_functionality;  // indicates if the interface functionality is restricted
@@ -306,9 +306,10 @@ struct winusb_device_handle_priv {
 	struct {
 		HANDLE dev_handle; // WinUSB needs an extra handle for the file
 		HANDLE api_handle; // used by the API to communicate with the device
+		unsigned int users; // one per explicit WinUSB claim or pending control transfer
 		uint8_t zlp[USB_MAXENDPOINTS]; // Current per-endpoint SHORT_PACKET_TERMINATE status (enum WINUSB_ZLP)
 	} interface_handle[USB_MAXINTERFACES];
-	int autoinit_count[USB_MAXINTERFACES]; // For auto-deinitialization
+	int autoinit_count[USB_MAXINTERFACES]; // HID automatic initialization
 };
 
 struct usbdk_transfer_priv {
@@ -319,6 +320,8 @@ struct usbdk_transfer_priv {
 
 struct winusb_transfer_priv {
 	uint8_t interface_number;
+	struct winusb_interface *control_api; // owns one use of interface_number until completion
+	bool autoinit_release; // this transfer holds an automatic HID use
 
 	uint8_t *hid_buffer; // 1 byte extended data buffer, required for HID
 	uint8_t *hid_dest;   // transfer buffer destination, required for HID

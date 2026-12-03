@@ -51,6 +51,11 @@ if RUN_TESTCORE
 TESTS += testcore
 endif
 
+if BUILD_WINUSB_TEST
+noinst_PROGRAMS += winusb_lazy
+TESTS += winusb_lazy
+endif
+
 if OS_DARWIN
 noinst_PROGRAMS += macos
 TESTS += macos
