@@ -105,6 +105,10 @@ private:
 	bool				fCancelled;
 };
 
+struct HaikuContext {
+	bool enumerated;
+};
+
 class USBRoster {
 public:
 			USBRoster();
@@ -114,6 +118,6 @@ public:
 private:
 	int		Start();
 	void		Stop();
-	void		EnumerateInto(struct libusb_context *ctx);
+	int		EnumerateInto(struct libusb_context *ctx);
 	void*		fLooper;
 };

@@ -227,7 +227,7 @@ const struct usbi_os_backend usbi_backend = {
 	/*.handle_events =*/ NULL,
 	/*.handle_transfer_completion =*/ haiku_handle_transfer_completion,
 
-	/*.context_priv_size =*/ 0,
+	/*.context_priv_size =*/ sizeof(HaikuContext),
 	/*.device_priv_size =*/ sizeof(USBDevice *),
 	/*.device_handle_priv_size =*/ sizeof(USBDeviceHandle *),
 	/*.transfer_priv_size =*/ sizeof(USBTransfer *),

@@ -37,14 +37,20 @@ class WatchedEntry;
 static usbi_mutex_static_t gRosterLock = USBI_MUTEX_INITIALIZER;
 
 /* Every device the roster currently knows about, in discovery order, so that
-   a context populated from the registry ends up with the same device order as
-   one populated by the constructor loop below. */
+   each new context receives the devices in the same order. */
 static WatchedEntry *gDeviceRegistry GUARDED_BY(gRosterLock) = NULL;
 
 /* Guards the roster reference count and USBRoster::fLooper. Never taken by
    the looper thread; see the lock order above. */
 static usbi_mutex_static_t gInitLock = USBI_MUTEX_INITIALIZER;
 static int gInitCount GUARDED_BY(gInitLock) = 0;
+
+
+static HaikuContext *
+ContextPriv(struct libusb_context *ctx)
+{
+	return static_cast<HaikuContext *>(usbi_get_context_priv(ctx));
+}
 
 
 class WatchedEntry {
@@ -56,7 +62,7 @@ public:
 	bool		InitCheck();
 
 	/* Called for a single context. */
-	void		AddToContext(struct libusb_context *ctx) REQUIRES(gRosterLock);
+	int		AddToContext(struct libusb_context *ctx) REQUIRES(gRosterLock);
 	void		RemoveFromContext(struct libusb_context *ctx) REQUIRES(gRosterLock);
 	WatchedEntry*	RegistryLink() const { return fRegistryLink; }
 
@@ -115,24 +121,13 @@ WatchedEntry::Unregister()
 }
 
 
-void
+int
 WatchedEntry::AddToContext(struct libusb_context *ctx)
 {
-	struct libusb_device *dev = usbi_get_device_by_session_id(ctx, fSessionID);
-	if (dev != NULL) {
-		usbi_dbg(ctx, "using previously allocated device with location %lu", fSessionID);
-		libusb_unref_device(dev);
-		return;
-	}
-
-	usbi_dbg(ctx, "allocating new device with location %lu", fSessionID);
-	dev = usbi_alloc_device(ctx, fSessionID);
+	struct libusb_device *dev = usbi_alloc_device(ctx, fSessionID);
 	if (dev == NULL) {
-		/* Logged as an error rather than debug: a context that silently
-		   ends up with fewer devices than its siblings is exactly the
-		   symptom this backend used to have. */
 		usbi_err(ctx, "device allocation failed");
-		return;
+		return LIBUSB_ERROR_NO_MEM;
 	}
 
 	*((USBDevice **)usbi_get_device_priv(dev)) = fDevice;
@@ -147,10 +142,11 @@ WatchedEntry::AddToContext(struct libusb_context *ctx)
 	if (usbi_sanitize_device(dev) < 0) {
 		usbi_err(ctx, "device sanitization failed");
 		libusb_unref_device(dev);
-		return;
+		return LIBUSB_SUCCESS;  // Skip this invalid device in every context.
 	}
 
 	usbi_connect_device(dev);
+	return LIBUSB_SUCCESS;
 }
 
 
@@ -163,17 +159,13 @@ WatchedEntry::RemoveFromContext(struct libusb_context *ctx)
 		return;
 	}
 
-	if (usbi_atomic_load(&ctx->hotplug_ready)) {
-		/* The device-left message takes over the reference held by the
-		   context's device list. */
-		usbi_disconnect_device(dev);
-	} else {
-		/* A context is only enumerated but not yet hotplug-ready while
-		   it is inside libusb_init_context(); no message is posted
-		   there, so nothing would inherit that reference. */
-		usbi_detach_device(dev);
-		libusb_unref_device(dev);
-	}
+	/* Detach before testing readiness: a newly initialized context can enumerate
+	   the device until it leaves the list. */
+	usbi_detach_device(dev);
+	if (usbi_atomic_load(&ctx->hotplug_ready))
+		usbi_hotplug_notification(ctx, dev, LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT);
+	else
+		libusb_unref_device(dev);  // No DEVICE_LEFT message owns the list reference.
 
 	libusb_unref_device(dev);
 }
@@ -255,18 +247,17 @@ WatchedEntry::WatchedEntry(BMessenger *messenger, entry_ref *ref)
 		sscanf(path.Path(), "/dev/bus/usb/%hhu", &fBusNumber);
 		fDeviceAddress = (uint8)(addr - (fBusNumber + 1));
 
-		/* Publish the device to the contexts that exist right now. A
-		   context created later picks it up from the registry, in
-		   USBRoster::EnumerateInto(). active_contexts_lock is held
-		   across the whole loop so that a context cannot be unlinked
-		   half way through it. */
+		/* Core lists a context before backend init and unlinks it after an init
+		   failure. Only publish arrivals once its initial scan succeeds. */
 		struct libusb_context *ctx;
 
 		usbi_mutex_static_lock(&gRosterLock);
 		Register();
 		usbi_mutex_static_lock(&active_contexts_lock);
-		for_each_context(ctx)
-			AddToContext(ctx);
+		for_each_context(ctx) {
+			if (ContextPriv(ctx)->enumerated)
+				AddToContext(ctx);
+		}
 		usbi_mutex_static_unlock(&active_contexts_lock);
 		usbi_mutex_static_unlock(&gRosterLock);
 	}
@@ -295,8 +286,10 @@ WatchedEntry::~WatchedEntry()
 		usbi_mutex_static_lock(&gRosterLock);
 		Unregister();
 		usbi_mutex_static_lock(&active_contexts_lock);
-		for_each_context(ctx)
-			RemoveFromContext(ctx);
+		for_each_context(ctx) {
+			if (ContextPriv(ctx)->enumerated)
+				RemoveFromContext(ctx);
+		}
 		usbi_mutex_static_unlock(&active_contexts_lock);
 		usbi_mutex_static_unlock(&gRosterLock);
 
@@ -382,37 +375,25 @@ RosterLooper::RosterLooper(USBRoster *roster)
 		return;
 	}
 
-	/* A failing Run() returns without unlocking the looper and without
-	   setting its fRunCalled, so the constructor's own lock is still held.
-	   Lock() would then nest rather than block and the rest of this would
-	   look like it worked, leaving a roster with no thread behind it and a
-	   looper that only this thread can ever unlock. Give up instead: Start()
-	   takes the object down through Stop(), where Quit() sees fRunCalled
-	   unset and simply deletes it. */
+	/* Run() spawns a suspended thread before it checks the looper port. */
+	fMessenger = new(std::nothrow) BMessenger(this);
+	if (fMessenger == NULL || !fMessenger->IsValid()) {
+		usbi_err(NULL, "failed to create a valid roster messenger");
+		return;
+	}
+
 	if (Run() < B_OK) {
 		usbi_err(NULL, "failed to start the roster looper thread");
 		return;
 	}
 
-	fMessenger = new(std::nothrow) BMessenger(this);
-	if (fMessenger == NULL) {
-		usbi_err(NULL, "error creating BMessenger object");
-		return;
-	}
-
 	if (Lock()) {
 		entry_ref ref;
-		entry.GetRef(&ref);
-		fRoot = new(std::nothrow) WatchedEntry(fMessenger, &ref);
-		Unlock();
-		if (fRoot == NULL)
-			return;
-		if (fRoot->InitCheck() == false) {
-			delete fRoot;
-			fRoot = NULL;
-			return;
+		if (entry.GetRef(&ref) == B_OK) {
+			fRoot = new(std::nothrow) WatchedEntry(fMessenger, &ref);
+			fInitCheck = fRoot != NULL && fRoot->InitCheck();
 		}
-		fInitCheck = true;
+		Unlock();
 	}
 }
 
@@ -513,15 +494,11 @@ USBRoster::Init(struct libusb_context *ctx)
 	if (gInitCount == 0)
 		status = Start();
 	if (status == LIBUSB_SUCCESS) {
-		/* Counted only on success, so that a roster that failed to
-		   start is retried by the next context instead of leaving
-		   every later context permanently empty. */
-		gInitCount++;
-
-		/* Every context has to be given the devices that are already
-		   present, not just the one that happened to start the roster.
-		   Devices showing up later are added by the roster itself. */
-		EnumerateInto(ctx);
+		status = EnumerateInto(ctx);
+		if (status == LIBUSB_SUCCESS)
+			gInitCount++;
+		else if (gInitCount == 0)
+			Stop();
 	}
 	usbi_mutex_static_unlock(&gInitLock);
 
@@ -541,14 +518,23 @@ USBRoster::Exit(struct libusb_context *ctx)
 }
 
 
-void
+int
 USBRoster::EnumerateInto(struct libusb_context *ctx)
 {
+	int status = LIBUSB_SUCCESS;
+
 	usbi_mutex_static_lock(&gRosterLock);
-	for (WatchedEntry *entry = gDeviceRegistry; entry != NULL;
-	     entry = entry->RegistryLink())
-		entry->AddToContext(ctx);
+	for (WatchedEntry *entry = gDeviceRegistry; entry != NULL; entry = entry->RegistryLink()) {
+		status = entry->AddToContext(ctx);
+		if (status != LIBUSB_SUCCESS) {
+			for (WatchedEntry *added = gDeviceRegistry; added != entry; added = added->RegistryLink())
+				added->RemoveFromContext(ctx);
+			break;
+		}
+	}
+	ContextPriv(ctx)->enumerated = status == LIBUSB_SUCCESS;
 	usbi_mutex_static_unlock(&gRosterLock);
+	return status;
 }
 
 
