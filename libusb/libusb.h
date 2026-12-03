@@ -48,7 +48,7 @@ typedef SSIZE_T ssize_t;
 #include <limits.h>
 #include <stdint.h>
 #include <sys/types.h>
-#if !defined(_MSC_VER)
+#if !defined(_MSC_VER) && !(defined(__WATCOMC__) && defined(_WIN32))
 #include <sys/time.h>
 #endif
 #include <time.h>
