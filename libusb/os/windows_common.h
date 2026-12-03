@@ -309,6 +309,7 @@ struct winusb_device_handle_priv {
 		unsigned int users; // one per explicit WinUSB claim or pending control transfer
 		uint8_t zlp[USB_MAXENDPOINTS]; // Current per-endpoint SHORT_PACKET_TERMINATE status (enum WINUSB_ZLP)
 	} interface_handle[USB_MAXINTERFACES];
+	int autoinit_count[USB_MAXINTERFACES]; // HID automatic initialization
 };
 
 struct usbdk_transfer_priv {
@@ -320,6 +321,7 @@ struct usbdk_transfer_priv {
 struct winusb_transfer_priv {
 	uint8_t interface_number;
 	struct winusb_interface *control_api; // owns one use of interface_number until completion
+	bool autoinit_release; // this transfer holds an automatic HID use
 
 	uint8_t *hid_buffer; // 1 byte extended data buffer, required for HID
 	uint8_t *hid_dest;   // transfer buffer destination, required for HID
@@ -357,6 +359,8 @@ struct windows_backend {
 		uint8_t bConfigurationValue, void **buffer);
 	int (*get_configuration)(struct libusb_device_handle *dev_handle, uint8_t *config);
 	int (*set_configuration)(struct libusb_device_handle *dev_handle, uint8_t config);
+	int (*initialize_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
+	int (*deinitialize_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*claim_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*release_interface)(struct libusb_device_handle *dev_handle, uint8_t interface_number);
 	int (*set_interface_altsetting)(struct libusb_device_handle *dev_handle,

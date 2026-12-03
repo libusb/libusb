@@ -8,6 +8,7 @@ static int root, child;
 static unsigned int opens, frees;
 static HANDLE last_control;
 static DWORD control_error = ERROR_IO_PENDING;
+static unsigned int rejected_controls;
 
 static BOOL WINAPI mock_initialize(HANDLE file, PWINUSB_INTERFACE_HANDLE api)
 {
@@ -36,6 +37,11 @@ static BOOL WINAPI mock_control(HANDLE api, WINUSB_SETUP_PACKET setup, PUCHAR bu
 {
 	UNUSED(setup); UNUSED(buffer); UNUSED(length); UNUSED(transferred); UNUSED(overlapped);
 	last_control = api;
+	if (rejected_controls) {
+		rejected_controls--;
+		SetLastError(ERROR_GEN_FAILURE);
+		return FALSE;
+	}
 	SetLastError(control_error);
 	return FALSE;
 }
@@ -144,36 +150,47 @@ int main(void)
 	CHECK(HANDLE_VALID(handoff));
 	CloseHandle(handoff);
 
-	// The child has no device path. Both recipients must use its associated handle.
+	// Original routing targets an open child for interface requests, and
+	// selects the first open interface for endpoint requests.
+	CHECK(libusb_claim_interface(handle, 2) == LIBUSB_SUCCESS);
 	first = control(handle, LIBUSB_RECIPIENT_INTERFACE, 2);
 	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && last_control == &child);
 	second = control(handle, LIBUSB_RECIPIENT_ENDPOINT, 0x82);
-	CHECK(winusb_submit_transfer(second) == LIBUSB_SUCCESS && last_control == &child);
+	CHECK(winusb_submit_transfer(second) == LIBUSB_SUCCESS && last_control == &root);
 	CHECK(libusb_claim_interface(handle, 1) == LIBUSB_SUCCESS);
+	CHECK(libusb_release_interface(handle, 2) == LIBUSB_SUCCESS);
 	finish(first);
 	finish(second);
 	CHECK(opens == 2 && frees == 2);
 	CHECK(libusb_release_interface(handle, 1) == LIBUSB_SUCCESS && frees == 3);
 
-	// The normal submission error path releases its reference without a callback.
+	// The normal submission error path releases all failed attempts.
 	control_error = ERROR_GEN_FAILURE;
 	first = control(handle, LIBUSB_RECIPIENT_INTERFACE, 2);
-	CHECK(usbi_backend.submit_transfer(first) == LIBUSB_ERROR_IO && frees == 5);
+	CHECK(usbi_backend.submit_transfer(first) == LIBUSB_ERROR_IO);
 	libusb_free_transfer(usbi_transfer_to_libusb_transfer(first));
-	first = control(handle, LIBUSB_RECIPIENT_ENDPOINT, 0x83);
-	CHECK(usbi_backend.submit_transfer(first) == LIBUSB_ERROR_NOT_FOUND && opens == 3);
-	libusb_free_transfer(usbi_transfer_to_libusb_transfer(first));
+	CHECK(get_winusb_device_handle_priv(handle)->interface_handle[1].users == 0);
+	control_error = ERROR_IO_PENDING;
+	rejected_controls = 1;
+	freed_before = frees;
+	first = control(handle, LIBUSB_RECIPIENT_INTERFACE, 1);
+	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && rejected_controls == 0);
+	CHECK(frees == freed_before + 1);
+	finish(first);
+	CHECK(frees == freed_before + 2);
 
-	// Descriptor interface numbers must fit the backend's interface arrays.
+	// Unknown targets retain the original fallback to an available interface.
 	for (i = USB_MAXINTERFACES; i <= 40; i += 8) {
 		config[29] = (unsigned char)i;
 		first = control(handle, LIBUSB_RECIPIENT_ENDPOINT, 0x82);
-		CHECK(usbi_backend.submit_transfer(first) == LIBUSB_ERROR_NOT_FOUND && opens == 3);
-		libusb_free_transfer(usbi_transfer_to_libusb_transfer(first));
+		CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && last_control == &root);
+		finish(first);
 	}
 	config[29] = 2;
-	control_error = ERROR_IO_PENDING;
 	first = control(handle, LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_INTERFACE, 5);
+	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && last_control == &root);
+	finish(first);
+	first = control(handle, LIBUSB_RECIPIENT_INTERFACE, 5);
 	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS && last_control == &root);
 	finish(first);
 
@@ -189,26 +206,19 @@ int main(void)
 	config[29] = 2;
 	priv->usb_interface[USB_MAXINTERFACES - 1].path = NULL;
 
-	// A rejected configuration request drops its use before trying libusb0.
-	CloseHandle(owner);
-	WinUSBX[SUB_API_LIBUSB0] = WinUSBX[SUB_API_WINUSB];
-	priv->usb_interface[1].sub_api = SUB_API_LIBUSB0;
-	first = control(handle, LIBUSB_RECIPIENT_DEVICE, 0);
-	((WINUSB_SETUP_PACKET *)usbi_transfer_to_libusb_transfer(first)->buffer)->Request = LIBUSB_REQUEST_SET_CONFIGURATION;
-	((WINUSB_SETUP_PACKET *)usbi_transfer_to_libusb_transfer(first)->buffer)->Value = 2;
-	freed_before = frees;
-	CHECK(winusb_submit_transfer(first) == LIBUSB_SUCCESS);
-	CHECK(get_winusb_transfer_priv(first)->control_api == &WinUSBX[SUB_API_LIBUSB0]);
-	CHECK(frees == freed_before + 1);
-	finish(first);
-	CHECK(frees == freed_before + 2);
-	priv->usb_interface[1].sub_api = SUB_API_WINUSB;
+	// Call the restored initialization callbacks directly, then hand off the file.
+	CHECK(winusb_backend.initialize_interface(handle, 1) == LIBUSB_SUCCESS);
+	CHECK(winusb_backend.deinitialize_interface(handle, 1) == LIBUSB_SUCCESS);
+	handoff = CreateFileA(available, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	CHECK(HANDLE_VALID(handoff));
+	CloseHandle(handoff);
 
 	freed_before = frees;
 	CHECK(libusb_claim_interface(handle, 2) == LIBUSB_SUCCESS);
 	winusb_close(handle);
 	CHECK(frees == freed_before + 2);
 	CHECK(DeleteFileA(available));
+	CloseHandle(owner);
 	CHECK(DeleteFileA(busy));
 	free(priv->usb_interface[1].endpoint);
 	free(priv->usb_interface[2].endpoint);
