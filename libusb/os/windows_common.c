@@ -301,18 +301,18 @@ enum libusb_transfer_status usbd_status_to_libusb_transfer_status(USBD_STATUS st
  */
 void windows_force_sync_completion(struct usbi_transfer *itransfer, ULONG size)
 {
-	struct libusb_transfer *transfer = USBI_TRANSFER_TO_LIBUSB_TRANSFER(itransfer);
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(TRANSFER_CTX(transfer));
+	struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_transfer_ctx(transfer));
 	struct windows_transfer_priv *transfer_priv = (struct windows_transfer_priv *)usbi_get_transfer_priv(itransfer);
 	OVERLAPPED *overlapped = &transfer_priv->overlapped;
 
-	usbi_dbg(TRANSFER_CTX(transfer), "transfer %p, length %lu", transfer, ULONG_CAST(size));
+	usbi_dbg(usbi_transfer_ctx(transfer), "transfer %p, length %lu", transfer, ULONG_CAST(size));
 
 	overlapped->Internal = (ULONG_PTR)STATUS_SUCCESS;
 	overlapped->InternalHigh = (ULONG_PTR)size;
 
 	if (!PostQueuedCompletionStatus(priv->completion_port, (DWORD)size, (ULONG_PTR)transfer->dev_handle, overlapped))
-		usbi_err(TRANSFER_CTX(transfer), "failed to post I/O completion: %s", windows_error_str(0));
+		usbi_err(usbi_transfer_ctx(transfer), "failed to post I/O completion: %s", windows_error_str(0));
 }
 
 /* Windows version detection */
@@ -517,9 +517,9 @@ static unsigned __stdcall windows_iocp_thread(void *arg)
 			continue;
 		}
 
-		itransfer = TRANSFER_PRIV_TO_USBI_TRANSFER(transfer_priv);
+		itransfer = usbi_transfer_priv_to_usbi_transfer(transfer_priv);
 #ifdef ENABLE_LOGGING
-		struct libusb_transfer *transfer = USBI_TRANSFER_TO_LIBUSB_TRANSFER(itransfer);
+		struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
 		usbi_dbg(ctx, "transfer %p completed, length %lu",
 			 transfer, ULONG_CAST(num_bytes));
 #endif
@@ -697,6 +697,14 @@ static int windows_set_option(struct libusb_context *ctx, enum libusb_option opt
 		return LIBUSB_SUCCESS;
 	}
 
+	if (option == LIBUSB_OPTION_WINDOWS_EXCLUSIVE_CLAIM) {
+		// Options are applied before the backend is initialized, so nothing
+		// is known yet about the drivers involved; the claim path decides.
+		usbi_dbg(ctx, "context %p will claim interfaces exclusively", ctx);
+		priv->exclusive_claim = true;
+		return LIBUSB_SUCCESS;
+	}
+
 	return LIBUSB_ERROR_NOT_SUPPORTED;
 }
 
@@ -711,7 +719,7 @@ static int windows_get_device_list(struct libusb_context *ctx, struct discovered
 static int windows_get_device_string(libusb_device *dev,
 	enum libusb_device_string_type string_type, char *data, int length)
 {
-	struct windows_context_priv* priv = (struct windows_context_priv *)usbi_get_context_priv(DEVICE_CTX(dev));
+	struct windows_context_priv* priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_device_ctx(dev));
 	if (NULL != priv->backend->get_device_string) {
 		return priv->backend->get_device_string(dev, string_type, data, length);
 	}
@@ -721,7 +729,7 @@ static int windows_get_device_string(libusb_device *dev,
 static int windows_get_config_string(libusb_device *dev,
 	uint8_t config_value, char *data, int length)
 {
-	struct windows_context_priv* priv = (struct windows_context_priv *)usbi_get_context_priv(DEVICE_CTX(dev));
+	struct windows_context_priv* priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_device_ctx(dev));
 	if (NULL != priv->backend->get_config_string) {
 		return priv->backend->get_config_string(dev, config_value, data, length);
 	}
@@ -732,7 +740,7 @@ static int windows_get_interface_string(libusb_device *dev,
 	uint8_t config_value, uint8_t interface_number, uint8_t alt_setting,
 	char *data, int length)
 {
-	struct windows_context_priv* priv = (struct windows_context_priv *)usbi_get_context_priv(DEVICE_CTX(dev));
+	struct windows_context_priv* priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_device_ctx(dev));
 	if (NULL != priv->backend->get_interface_string) {
 		return priv->backend->get_interface_string(dev, config_value,
 			interface_number, alt_setting, data, length);
@@ -742,7 +750,7 @@ static int windows_get_interface_string(libusb_device *dev,
 
 static int windows_open(struct libusb_device_handle *dev_handle)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	struct windows_device_handle_priv *handle_priv = (struct windows_device_handle_priv *)usbi_get_device_handle_priv(dev_handle);
 
 	list_init(&handle_priv->active_transfers);
@@ -751,40 +759,40 @@ static int windows_open(struct libusb_device_handle *dev_handle)
 
 static void windows_close(struct libusb_device_handle *dev_handle)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	priv->backend->close(dev_handle);
 }
 
 static int windows_get_active_config_descriptor(struct libusb_device *dev,
 	void *buffer, size_t len)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(DEVICE_CTX(dev));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_device_ctx(dev));
 	return priv->backend->get_active_config_descriptor(dev, buffer, len);
 }
 
 static int windows_get_config_descriptor(struct libusb_device *dev,
 	uint8_t config_index, void *buffer, size_t len)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(DEVICE_CTX(dev));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_device_ctx(dev));
 	return priv->backend->get_config_descriptor(dev, config_index, buffer, len);
 }
 
 static int windows_get_config_descriptor_by_value(struct libusb_device *dev,
 	uint8_t bConfigurationValue, void **buffer)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(DEVICE_CTX(dev));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_device_ctx(dev));
 	return priv->backend->get_config_descriptor_by_value(dev, bConfigurationValue, buffer);
 }
 
 static int windows_get_configuration(struct libusb_device_handle *dev_handle, uint8_t *config)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->get_configuration(dev_handle, config);
 }
 
 static int windows_set_configuration(struct libusb_device_handle *dev_handle, int config)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	if (config == -1)
 		config = 0;
 	return priv->backend->set_configuration(dev_handle, (uint8_t)config);
@@ -792,45 +800,45 @@ static int windows_set_configuration(struct libusb_device_handle *dev_handle, in
 
 static int windows_claim_interface(struct libusb_device_handle *dev_handle, uint8_t interface_number)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->claim_interface(dev_handle, interface_number);
 }
 
 static int windows_release_interface(struct libusb_device_handle *dev_handle, uint8_t interface_number)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->release_interface(dev_handle, interface_number);
 }
 
 static int windows_set_interface_altsetting(struct libusb_device_handle *dev_handle,
 	uint8_t interface_number, uint8_t altsetting)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->set_interface_altsetting(dev_handle, interface_number, altsetting);
 }
 
 static int windows_clear_halt(struct libusb_device_handle *dev_handle, unsigned char endpoint)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->clear_halt(dev_handle, endpoint);
 }
 
 static int windows_reset_device(struct libusb_device_handle *dev_handle)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->reset_device(dev_handle);
 }
 
 static void windows_destroy_device(struct libusb_device *dev)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(DEVICE_CTX(dev));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_device_ctx(dev));
 	priv->backend->destroy_device(dev);
 }
 
 static int windows_endpoint_supports_raw_io(libusb_device_handle* dev_handle,
 	uint8_t endpoint)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	if (priv->backend->endpoint_supports_raw_io)
 		return priv->backend->endpoint_supports_raw_io(dev_handle, endpoint);
 	return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -839,7 +847,7 @@ static int windows_endpoint_supports_raw_io(libusb_device_handle* dev_handle,
 static int windows_endpoint_set_raw_io(libusb_device_handle* dev_handle,
 	uint8_t endpoint, int enable)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 
 	if (priv->backend->endpoint_supports_raw_io == NULL
 		|| priv->backend->endpoint_supports_raw_io(dev_handle, endpoint) != 1
@@ -852,7 +860,7 @@ static int windows_endpoint_set_raw_io(libusb_device_handle* dev_handle,
 static int windows_get_max_raw_io_transfer_size(struct libusb_device_handle *dev_handle,
 	uint8_t endpoint)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(HANDLE_CTX(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	if (priv->backend->get_max_raw_io_transfer_size)
 		return priv->backend->get_max_raw_io_transfer_size(dev_handle, endpoint);
 	return LIBUSB_ERROR_NOT_SUPPORTED;
@@ -860,9 +868,9 @@ static int windows_get_max_raw_io_transfer_size(struct libusb_device_handle *dev
 
 static int windows_submit_transfer(struct usbi_transfer *itransfer) REQUIRES(itransfer->lock)
 {
-	struct libusb_transfer *transfer = USBI_TRANSFER_TO_LIBUSB_TRANSFER(itransfer);
+	struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
 	struct libusb_device_handle *dev_handle = transfer->dev_handle;
-	struct libusb_context *ctx = HANDLE_CTX(dev_handle);
+	struct libusb_context *ctx = usbi_handle_ctx(dev_handle);
 	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(ctx);
 	struct windows_device_handle_priv *handle_priv = (struct windows_device_handle_priv *)usbi_get_device_handle_priv(dev_handle);
 	struct windows_transfer_priv *transfer_priv = (struct windows_transfer_priv *)usbi_get_transfer_priv(itransfer);
@@ -915,7 +923,7 @@ static int windows_submit_transfer(struct usbi_transfer *itransfer) REQUIRES(itr
 
 static int windows_cancel_transfer(struct usbi_transfer *itransfer)
 {
-	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(ITRANSFER_CTX(itransfer));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_itransfer_ctx(itransfer));
 	struct windows_transfer_priv *transfer_priv = (struct windows_transfer_priv *)usbi_get_transfer_priv(itransfer);
 
 	// Try CancelIoEx() on the transfer
@@ -929,16 +937,17 @@ static int windows_cancel_transfer(struct usbi_transfer *itransfer)
 	if (priv->backend->cancel_transfer)
 		return priv->backend->cancel_transfer(itransfer);
 
-	usbi_warn(ITRANSFER_CTX(itransfer), "cancellation not supported for this transfer's driver");
+	usbi_warn(usbi_itransfer_ctx(itransfer), "cancellation not supported for this transfer's driver");
 	return LIBUSB_ERROR_NOT_SUPPORTED;
 }
 
 static int windows_handle_transfer_completion(struct usbi_transfer *itransfer) EXCLUDES(itransfer->lock)
 {
-	struct libusb_context *ctx = ITRANSFER_CTX(itransfer);
+	struct libusb_context *ctx = usbi_itransfer_ctx(itransfer);
 	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(ctx);
 	const struct windows_backend *backend = priv->backend;
 	struct windows_transfer_priv *transfer_priv = (struct windows_transfer_priv *)usbi_get_transfer_priv(itransfer);
+	struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
 	enum libusb_transfer_status status, istatus;
 	DWORD result, bytes_transferred;
 	HANDLE transfer_handle;
@@ -956,17 +965,32 @@ static int windows_handle_transfer_completion(struct usbi_transfer *itransfer) E
 	else
 		result = GetLastError();
 
-#ifdef ENABLE_LOGGING
-	struct libusb_transfer *transfer = USBI_TRANSFER_TO_LIBUSB_TRANSFER(itransfer);
 	usbi_dbg(ctx, "handling transfer %p completion with errcode %lu, length %lu",
 		 transfer, ULONG_CAST(result), ULONG_CAST(bytes_transferred));
-#endif
 
 	switch (result) {
 	case NO_ERROR:
 		status = backend->copy_transfer_data(itransfer, bytes_transferred);
 		break;
 	case ERROR_GEN_FAILURE:
+		if (transfer->type == LIBUSB_TRANSFER_TYPE_ISOCHRONOUS) {
+			/*
+			 * An isochronous endpoint cannot stall (no handshake phase). The USB
+			 * stack fails a whole isochronous request this way when every packet
+			 * in it failed or it could not be scheduled; the endpoint keeps
+			 * running and no data was transferred. The driver may leave its
+			 * packet results unwritten, so they are not read here.
+			 */
+			for (int i = 0; i < transfer->num_iso_packets; i++) {
+				transfer->iso_packet_desc[i].actual_length = 0;
+				transfer->iso_packet_desc[i].status = LIBUSB_TRANSFER_ERROR;
+			}
+
+			usbi_dbg(ctx, "detected isochronous request failure");
+			status = LIBUSB_TRANSFER_ERROR;
+			break;
+		}
+
 		usbi_dbg(ctx, "detected endpoint stall");
 		status = LIBUSB_TRANSFER_STALL;
 		break;

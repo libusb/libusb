@@ -10,6 +10,16 @@ on:
       - '**'
   pull_request:
 
+# Keep the long-running stress test on master unless a PR opts in with a
+# force_testcore or force_long_tests label. Labels are read from the event
+# payload, so a newly added label takes effect on the next push or reopen.
+env:
+  TESTCORE_CONFIGURE_FLAG: >-
+    ${{ (github.ref == 'refs/heads/master' ||
+         contains(github.event.pull_request.labels.*.name, 'force_testcore') ||
+         contains(github.event.pull_request.labels.*.name, 'force_long_tests'))
+        && '--enable-testcore' || '' }}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -40,13 +50,14 @@ jobs:
           usesh: true
           cache-after-prepare: true
           prepare: |
-            /usr/sbin/pkg_add gmake git-base
+            /usr/sbin/pkg_add -u gmake git-base
           run: |
             set -e
             uname -a
             cc --version | head -1
             mkdir build && cd build
             ../configure --enable-examples-build --enable-tests-build \
+              ${{ env.TESTCORE_CONFIGURE_FLAG }} \
               || { cat config.log; exit 1; }
             gmake -j4
             gmake check || { cat tests/test-suite.log; exit 1; }
