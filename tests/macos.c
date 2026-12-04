@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <inttypes.h>
 #include "libusbi.h"
+#include "os/darwin_timeout.h"
 #include "libusb_testlib.h"
 
 #define LIBUSB_TEST_CLEAN_EXIT(code) \
@@ -121,8 +122,30 @@ static libusb_testlib_result test_macos_version_fallback(void) {
   LIBUSB_TEST_CLEAN_EXIT(TEST_STATUS_SUCCESS);
 }
 
+static libusb_testlib_result test_darwin_timeout(void) {
+  libusb_context *test_ctx = NULL;
+  const uint32_t len = 512;
+  const uint32_t partial = 64;
+
+  /* raw timeout via ReadPipeAsyncTO: full count is stale, partial is kept */
+  LIBUSB_EXPECT(==, darwin_timeout_transferred(true, true, len, len), 0);
+  LIBUSB_EXPECT(==, darwin_timeout_transferred(true, true, partial, len), partial);
+  LIBUSB_EXPECT(==, darwin_timeout_transferred(true, true, 0, len), 0);
+
+  /* any other call (OUT, control, stream, interrupt pipe) keeps the count */
+  LIBUSB_EXPECT(==, darwin_timeout_transferred(true, false, len, len), len);
+  LIBUSB_EXPECT(==, darwin_timeout_transferred(true, false, partial, len), partial);
+
+  /* success and underrun are not raw timeouts */
+  LIBUSB_EXPECT(==, darwin_timeout_transferred(false, true, len, len), len);
+  LIBUSB_EXPECT(==, darwin_timeout_transferred(false, true, partial, len), partial);
+
+  LIBUSB_TEST_CLEAN_EXIT(TEST_STATUS_SUCCESS);
+}
+
 static const libusb_testlib_test tests[] = {
   { "test_macos_version_fallback", &test_macos_version_fallback },
+  { "test_darwin_timeout", &test_darwin_timeout },
   LIBUSB_NULL_TEST
 };
 

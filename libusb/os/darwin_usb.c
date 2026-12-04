@@ -50,6 +50,7 @@
 #endif
 
 #include "darwin_usb.h"
+#include "darwin_timeout.h"
 
 /* Both kIOMasterPortDefault or kIOMainPortDefault are synonyms for 0. */
 static const mach_port_t darwin_default_master_port = 0;
@@ -3009,6 +3010,9 @@ static int submit_bulk_transfer(struct usbi_transfer *itransfer) REQUIRES(itrans
   if (pipe_properties.transfer_type != kUSBInterrupt)
     itransfer->timeout_flags |= USBI_TRANSFER_OS_HANDLES_TIMEOUT;
 
+  /* Darwin selects ReadPipeAsyncTO by pipe type, not by transfer type */
+  tpriv->read_pipe_to = pipe_properties.transfer_type != kUSBInterrupt && usbi_is_xferin(transfer);
+
   /* publish the submit-side transfer state to darwin_async_io_callback
      (see submit_fence in struct usbi_transfer) */
   usbi_atomic_store(&itransfer->submit_fence, 1);
@@ -3249,9 +3253,9 @@ static int darwin_submit_transfer(struct usbi_transfer *itransfer) REQUIRES(itra
   struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
   struct darwin_transfer_priv *tpriv = (struct darwin_transfer_priv *)usbi_get_transfer_priv(itransfer);
 
-  /* transfers may be resubmitted; clear the cached zero-length-packet pipe
-     unless this submission sets it again */
-  tpriv->zlp_interface = NULL;
+  /* transfers may be resubmitted; clear flags in case this submission sets them again */
+  tpriv->zlp_interface = NULL;		/* clear the cached zero-length-packet pipe */
+  tpriv->read_pipe_to = false;		/* and the timed-out-read flag */
 
   switch (transfer->type) {
   case LIBUSB_TRANSFER_TYPE_CONTROL:
@@ -3435,18 +3439,29 @@ static int darwin_handle_transfer_completion (struct usbi_transfer *itransfer) {
 
   usbi_dbg (ctx, "handling transfer completion type %s with kernel status %d", transfer_types[transfer->type], tpriv->result);
 
-  if (kIOReturnSuccess == tpriv->result || kIOReturnUnderrun == tpriv->result || kIOUSBTransactionTimeout == tpriv->result) {
-    if (is_isoc && tpriv->isoc_framelist) {
-      /* copy isochronous results back */
+  if (is_isoc && tpriv->isoc_framelist &&
+      (kIOReturnSuccess == tpriv->result || kIOReturnUnderrun == tpriv->result || kIOUSBTransactionTimeout == tpriv->result)) {
+    /* copy isochronous results back. Each frame carries its own frStatus/frActCount
+       from the controller's frame list, independently of the pipe's overall result,
+       so these remain meaningful even when the pipe as a whole timed out. */
 
-      for (int i = 0; i < transfer->num_iso_packets ; i++) {
-        struct libusb_iso_packet_descriptor *lib_desc = &transfer->iso_packet_desc[i];
-        lib_desc->status = darwin_transfer_status (itransfer, tpriv->isoc_framelist[i].frStatus);
-        lib_desc->actual_length = tpriv->isoc_framelist[i].frActCount;
-      }
-    } else if (!is_isoc) {
-      itransfer->transferred += tpriv->size;
+    for (int i = 0; i < transfer->num_iso_packets ; i++) {
+      struct libusb_iso_packet_descriptor *lib_desc = &transfer->iso_packet_desc[i];
+      lib_desc->status = darwin_transfer_status (itransfer, tpriv->isoc_framelist[i].frStatus);
+      lib_desc->actual_length = tpriv->isoc_framelist[i].frActCount;
     }
+  } else if (!is_isoc &&
+             (kIOReturnSuccess == tpriv->result || kIOReturnUnderrun == tpriv->result ||
+              kIOUSBTransactionTimeout == tpriv->result)) {
+    /* Timeout byte counts are valid unless this is the stale full-length
+       ReadPipeAsyncTO case. */
+    const bool raw_timeout = kIOUSBTransactionTimeout == tpriv->result;
+    const uint32_t counted = darwin_timeout_transferred (
+        raw_timeout, tpriv->read_pipe_to, tpriv->size, (uint32_t) transfer->length);
+    if (counted != tpriv->size)
+      usbi_warn (ctx, "discarding stale byte count on bulk IN timeout: endpoint 0x%02x, reported %u, requested %u",
+                 transfer->endpoint, (unsigned) tpriv->size, (unsigned) transfer->length);
+    itransfer->transferred += counted;
   }
 
   /* it is ok to handle cancelled transfers without calling usbi_handle_transfer_cancellation (we catch timeout transfers) */
