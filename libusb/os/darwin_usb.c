@@ -3213,9 +3213,9 @@ static int darwin_submit_transfer(struct usbi_transfer *itransfer) REQUIRES(itra
   struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
   struct darwin_transfer_priv *tpriv = (struct darwin_transfer_priv *)usbi_get_transfer_priv(itransfer);
 
-  /* transfers may be resubmitted; clear the cached zero-length-packet pipe
-     unless this submission sets it again */
-  tpriv->zlp_interface = NULL;
+  /* transfers may be resubmitted; clear flags in case this submission sets them again */
+  tpriv->zlp_interface = NULL;		/* clear the cached zero-length-packet pipe */
+  tpriv->read_pipe_to = false;		/* and the timed-out-read flag */
 
   switch (transfer->type) {
   case LIBUSB_TRANSFER_TYPE_CONTROL:
