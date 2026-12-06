@@ -102,13 +102,13 @@ echo ""
 echo "Building ..."
 
 if [ "${tidy}" = "yes" ]; then
-	# $(@D) and $(<F) are GNU Make automatic variables.
-	# $(@D): '$(@D)' is equivalent to '$(dirname $@)'.
-	# $(<F): '$(<F)' is equivalent to '$(notdir $<)'.
-	# example: 'src/foo.c' -> 'builddir/src/foo.c.compdb.json'
+	# $@ is the GNU Make automatic variable for the current target.
+	# For example, dpfp.o and dpfp_threaded-dpfp.o both come from dpfp.c.
+	# -MJ writes dpfp.o.compdb.json and dpfp_threaded-dpfp.o.compdb.json
+	# so parallel builds keep both sets of compiler flags.
 	# More info: https://www.gnu.org/software/make/manual/html_node/Automatic-Variables.html
-	# add CFLAGS here as automake escapes them
-	cflags+=" -MJ \$(@D)/\$(<F).compdb.json"
+	# Pass CFLAGS to make here because Automake escapes them.
+	cflags+=" -MJ \$@.compdb.json"
 	make -j4 -k CFLAGS="${cflags}" CXXFLAGS="${cflags}"
 
 	# Create compile_commands.json from all the .compdb.json files.
