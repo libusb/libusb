@@ -5437,7 +5437,10 @@ static int hid_submit_bulk_transfer(int sub_api, struct usbi_transfer *itransfer
 	transfer_priv->hid_expected_size = transfer->length;
 
 	if (direction_in) {
-		transfer_priv->hid_dest = transfer->buffer;
+		// A zero-length transfer may pass a NULL buffer. Point hid_dest at the
+		// temporary buffer so hid_copy_transfer_data() still runs its byte-count
+		// check; hid_expected_size is zero, so it copies nothing.
+		transfer_priv->hid_dest = transfer->length == 0 ? transfer_priv->hid_buffer : transfer->buffer;
 		usbi_dbg(usbi_transfer_ctx(transfer), "reading %d bytes (report ID: 0x00)", length);
 		ret = ReadFile(hid_handle, transfer_priv->hid_buffer, length + 1, NULL, overlapped);
 	} else {
