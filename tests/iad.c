@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include <config.h>
 #include <stdio.h>
 
 /* Compile descriptor.c with a stub backend to test the public API without USB hardware. */
@@ -11,9 +12,8 @@ static const struct {
 	uint8_t config[35];
 } cases[] = {
 	{ "trailing short IAD", LIBUSB_ERROR_IO, {
-		9, LIBUSB_DT_CONFIG, 18, 0, 1, 1, 0, 0x80, 0,
-		2, LIBUSB_DT_ENDPOINT, 4, 0, 0, 0,
-		3, LIBUSB_DT_INTERFACE_ASSOCIATION, 0,
+		9, LIBUSB_DT_CONFIG, 16, 0, 1, 1, 0, 0x80, 0,
+		7, LIBUSB_DT_INTERFACE_ASSOCIATION, 0, 1, 0xff, 1, 2,
 	} },
 	{ "short IAD followed by another descriptor", LIBUSB_ERROR_IO, {
 		9, LIBUSB_DT_CONFIG, 18, 0, 1, 1, 0, 0x80, 0,
