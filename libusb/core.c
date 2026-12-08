@@ -2589,7 +2589,7 @@ static enum libusb_log_level get_env_debug_level(void)
 #endif
 
 /** \ingroup libusb_lib
- * Deprecated initialization function. Equivalent to calling libusb_init_context with no options.
+ * Initialize libusb. Equivalent to calling libusb_init_context with no options.
  *
  * \see libusb_init_context
  */
