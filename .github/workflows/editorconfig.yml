@@ -18,4 +18,9 @@ jobs:
 
       - uses: editorconfig-checker/action-editorconfig-checker@v3.0.0
 
-      - run: editorconfig-checker -format gcc
+      - id: check
+        run: editorconfig-checker
+
+      - name: Show EditorConfig failure locations
+        if: failure() && steps.check.outcome == 'failure'
+        run: editorconfig-checker -format gcc
