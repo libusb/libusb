@@ -1452,7 +1452,7 @@ struct usbi_os_backend {
 	 * This function gets called with itransfer->lock locked!
 	 *
 	 * Return:
-	 * - 0 on success
+	 * - LIBUSB_SUCCESS on success
 	 * - LIBUSB_ERROR_NO_DEVICE if the device has been disconnected
 	 * - another LIBUSB_ERROR code on other failure
 	 */
@@ -1511,7 +1511,7 @@ struct usbi_os_backend {
 	 * take usbi_transfer.lock to prevent races. See the documentation for
 	 * the usbi_transfer structure.
 	 *
-	 * Return 0 on success, or a LIBUSB_ERROR code on failure.
+	 * Return LIBUSB_SUCCESS on success, or a LIBUSB_ERROR code on failure.
 	 */
 	int (*handle_events)(struct libusb_context *ctx,
 		void *event_data, unsigned int count, unsigned int num_ready);

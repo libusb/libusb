@@ -1351,7 +1351,7 @@ void API_EXPORTED libusb_free_transfer(struct libusb_transfer *transfer)
 /* iterates through the flying transfers, and rearms the timer based on the
  * next upcoming timeout.
  * NB: flying_transfers_lock must be held when calling this.
- * returns 0 on success or a LIBUSB_ERROR code on failure.
+ * returns LIBUSB_SUCCESS on success or a LIBUSB_ERROR code on failure.
  */
 #ifdef HAVE_OS_TIMER
 static int arm_timer_for_next_timeout(struct libusb_context *ctx)
@@ -1359,7 +1359,7 @@ static int arm_timer_for_next_timeout(struct libusb_context *ctx)
 	struct usbi_transfer *itransfer;
 
 	if (!usbi_using_timer(ctx))
-		return 0;
+		return LIBUSB_SUCCESS;
 
 	for_each_transfer(ctx, itransfer) {
 		struct timespec *cur_ts = &itransfer->timeout;
@@ -1386,7 +1386,7 @@ static int arm_timer_for_next_timeout(struct libusb_context *ctx)
 static inline int arm_timer_for_next_timeout(struct libusb_context *ctx)
 {
 	UNUSED(ctx);
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 #endif
 
@@ -1479,7 +1479,7 @@ static int remove_from_flying_list(struct usbi_transfer *itransfer)
  * return immediately.
  *
  * \param transfer the transfer to submit
- * \returns 0 on success
+ * \returns \ref LIBUSB_SUCCESS on success
  * \returns \ref LIBUSB_ERROR_NO_DEVICE if the device has been disconnected
  * \returns \ref LIBUSB_ERROR_BUSY if the transfer has already been submitted.
  * \returns \ref LIBUSB_ERROR_NOT_SUPPORTED if the transfer flags are not supported
@@ -2349,7 +2349,7 @@ static int get_next_timeout(libusb_context *ctx, struct timeval *tv,
  * \param tv the maximum time to block waiting for events, or an all zero
  * timeval struct for non-blocking mode
  * \param completed pointer to completion integer to check, or NULL
- * \returns 0 on success
+ * \returns \ref LIBUSB_SUCCESS on success
  * \returns \ref LIBUSB_ERROR_INVALID_PARAM if timeval is invalid
  * \returns another LIBUSB_ERROR code on other failure
  * \ref libusb_mtasync
@@ -2368,7 +2368,7 @@ int API_EXPORTED libusb_handle_events_timeout_completed(libusb_context *ctx,
 	if (r) {
 		/* timeout already expired */
 		handle_timeouts(ctx);
-		return 0;
+		return LIBUSB_SUCCESS;
 	}
 
 retry:
@@ -2407,7 +2407,8 @@ already_done:
 		return r;
 	else if (r == 1)
 		handle_timeouts(ctx);
-	return 0;
+
+	return LIBUSB_SUCCESS;
 }
 
 /** \ingroup libusb_poll
@@ -2424,7 +2425,7 @@ already_done:
  * \param ctx the context to operate on, or NULL for the default context
  * \param tv the maximum time to block waiting for events, or an all zero
  * timeval struct for non-blocking mode
- * \returns 0 on success, or a LIBUSB_ERROR code on failure
+ * \returns LIBUSB_SUCCESS on success, or a LIBUSB_ERROR code on failure
  */
 int API_EXPORTED libusb_handle_events_timeout(libusb_context *ctx,
 	struct timeval *tv)
@@ -2444,13 +2445,15 @@ int API_EXPORTED libusb_handle_events_timeout(libusb_context *ctx,
  * libusb_handle_events_timeout_completed() to avoid race conditions.
  *
  * \param ctx the context to operate on, or NULL for the default context
- * \returns 0 on success, or a LIBUSB_ERROR code on failure
+ * \returns LIBUSB_SUCCESS on success, or a LIBUSB_ERROR code on failure
  */
 int API_EXPORTED libusb_handle_events(libusb_context *ctx)
 {
 	struct timeval tv;
+
 	tv.tv_sec = 60;
 	tv.tv_usec = 0;
+
 	return libusb_handle_events_timeout_completed(ctx, &tv, NULL);
 }
 
@@ -2465,15 +2468,17 @@ int API_EXPORTED libusb_handle_events(libusb_context *ctx)
  *
  * \param ctx the context to operate on, or NULL for the default context
  * \param completed pointer to completion integer to check, or NULL
- * \returns 0 on success, or a LIBUSB_ERROR code on failure
+ * \returns LIBUSB_SUCCESS on success, or a LIBUSB_ERROR code on failure
  * \ref libusb_mtasync
  */
 int API_EXPORTED libusb_handle_events_completed(libusb_context *ctx,
 	int *completed)
 {
 	struct timeval tv;
+
 	tv.tv_sec = 60;
 	tv.tv_usec = 0;
+
 	return libusb_handle_events_timeout_completed(ctx, &tv, completed);
 }
 
@@ -2491,7 +2496,7 @@ int API_EXPORTED libusb_handle_events_completed(libusb_context *ctx,
  * \param ctx the context to operate on, or NULL for the default context
  * \param tv the maximum time to block waiting for events, or zero for
  * non-blocking mode
- * \returns 0 on success
+ * \returns \ref LIBUSB_SUCCESS on success
  * \returns \ref LIBUSB_ERROR_INVALID_PARAM if timeval is invalid
  * \returns another LIBUSB_ERROR code on other failure
  * \ref libusb_mtasync
@@ -2510,7 +2515,7 @@ int API_EXPORTED libusb_handle_events_locked(libusb_context *ctx,
 	if (r) {
 		/* timeout already expired */
 		handle_timeouts(ctx);
-		return 0;
+		return LIBUSB_SUCCESS;
 	}
 
 	return handle_events(ctx, &poll_timeout);
