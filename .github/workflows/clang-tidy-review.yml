@@ -1,0 +1,82 @@
+name: clang-tidy-review
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - udev: enable
+            exclude: libusb/os/linux_netlink.c
+          - udev: disable
+            exclude: libusb/os/linux_udev.c,tests/umockdev.c
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ZedThree/clang-tidy-review@v0.23.1
+        with:
+          apt_packages: libudev-dev,libumockdev-dev,umockdev,autoconf,automake,libtool,pkg-config,clang
+          split_workflow: true
+          config_file: '/github/workspace/.clang-tidy'
+          clang_tidy_version: 21
+          build_dir: build-tidy
+          exclude: tests/fuzz/*,${{ matrix.exclude }}
+          install_commands: >-
+            ./bootstrap.sh &&
+            .private/ci-build.sh --clang-tidy --no-asan --build-dir build-tidy
+            -- --${{ matrix.udev }}-udev --srcdir=/github/workspace
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tidy-${{ matrix.udev }}
+          path: clang-tidy-review-output.json
+          if-no-files-found: error
+
+  collect:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tidy-*
+          path: reviews
+      - name: Combine backend findings into one PR review
+        run: |
+          jq -n --slurpfile udev reviews/tidy-enable/clang-tidy-review-output.json \
+            --slurpfile netlink reviews/tidy-disable/clang-tidy-review-output.json \
+            '{event: "COMMENT", body: "clang-tidy reported warnings",
+              comments: ([$udev[], $netlink[] | .comments[]?] | unique)}' > clang-tidy-review-output.json
+          jq '{pr_number: .number}' "$GITHUB_EVENT_PATH" > clang-tidy-review-metadata.json
+      - uses: ZedThree/clang-tidy-review/upload@v0.23.1
+
+  full:
+    if: github.event_name != 'pull_request'
+    name: Full scan (--${{ matrix.udev }}-udev)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        udev: [enable, disable]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: master
+      - name: Install build and analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config libudev-dev libumockdev-dev umockdev clang-21 clang-tidy-21
+      - name: Build compilation database and check all compiled sources
+        run: |
+          export PATH="/usr/lib/llvm-21/bin:$PATH"
+          ./bootstrap.sh
+          .private/ci-build.sh --clang-tidy --no-asan --build-dir build-tidy -- --${{ matrix.udev }}-udev --srcdir="$PWD"
+          run-clang-tidy-21 -p build-tidy -warnings-as-errors='*' -header-filter="^$PWD/(libusb|examples|tests)/" -j 2
