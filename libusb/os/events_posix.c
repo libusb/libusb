@@ -32,6 +32,9 @@
 #ifdef HAVE_TIMERFD
 #include <sys/timerfd.h>
 #endif
+#ifdef __APPLE__
+#include <AvailabilityMacros.h>
+#endif
 
 #ifdef __EMSCRIPTEN__
 /* On Emscripten `pipe` does not conform to the spec and does not block
@@ -71,6 +74,15 @@ static void em_libusb_wait(const _Atomic int *ptr, int expected_value, int timeo
 typedef nfds_t usbi_nfds_t;
 #else
 typedef unsigned int usbi_nfds_t;
+#endif
+
+/* On macOS, pipe2 requires both the macOS 27 SDK, and a deployment target of at least 27. */
+#ifdef __APPLE__
+#if ((MAC_OS_X_VERSION_MAX_ALLOWED >= 270000) && (MAC_OS_X_VERSION_MIN_REQUIRED >= 270000))
+#define HAVE_PIPE2 1
+#else
+#undef HAVE_PIPE2
+#endif
 #endif
 
 int usbi_create_event(usbi_event_t *event)
