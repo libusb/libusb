@@ -175,6 +175,26 @@ jobs:
           -property:Platform=${{ matrix.architecture }}
           -property:PlatformToolset=${{ matrix.compiler.toolset }}
 
+      # These rules need no hardware, and the MSVC hotplug jobs are the only CI
+      # configuration that builds hotplug support: run them here so the state
+      # transitions around a withheld announcement stay covered.
+      - name: Run the hotplug rule tests
+        if: >-
+          ${{ !cancelled()
+              && matrix.architecture == 'x64'
+              && matrix.configuration_family.second == 'Release-Hotplug-MT'
+              && steps.second_build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $exe = "build/${{ matrix.compiler.toolset }}/x64/Release-Hotplug-MT/hotplug_rules.exe"
+          if (-not (Test-Path $exe)) {
+            throw "$exe was not built"
+          }
+          & $exe -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "hotplug_rules failed with exit code $LASTEXITCODE"
+          }
+
       - name: Upload ${{ matrix.configuration_family.first }} artifacts
         if: ${{ !cancelled() && steps.first_build.outcome == 'success' }}
         uses: actions/upload-artifact@v7
