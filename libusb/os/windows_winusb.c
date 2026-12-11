@@ -632,19 +632,19 @@ static int get_sub_api(char *driver, int api)
 
 static int windows_initialize_interface(struct libusb_device_handle *dev_handle, uint8_t interface_number)
 {
-	struct windows_context_priv *priv = usbi_get_context_priv(usbi_handle_ctx(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->initialize_interface(dev_handle, interface_number);
 }
 
 static int windows_deinitialize_interface(struct libusb_device_handle *dev_handle, uint8_t interface_number)
 {
-	struct windows_context_priv *priv = usbi_get_context_priv(usbi_handle_ctx(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 	return priv->backend->deinitialize_interface(dev_handle, interface_number);
 }
 
 static bool exclusive_claim_requested(struct libusb_device_handle *dev_handle)
 {
-	struct windows_context_priv *priv = usbi_get_context_priv(usbi_handle_ctx(dev_handle));
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(usbi_handle_ctx(dev_handle));
 
 	return priv->exclusive_claim;
 }
@@ -2963,7 +2963,7 @@ static int winusb_set_configuration(struct libusb_device_handle *dev_handle, uin
 
 static int winusb_initialize_interface(struct libusb_device_handle *dev_handle, uint8_t iface)
 {
-	struct winusb_device_priv *priv = usbi_get_device_priv(dev_handle->dev);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
 	int r;
 
 	CHECK_SUPPORTED_API(priv->apib, initialize_interface);
@@ -3854,7 +3854,7 @@ static int winusbx_claim_interface(int sub_api, struct libusb_device_handle *dev
 {
 	struct libusb_context *ctx = usbi_handle_ctx(dev_handle);
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
-	struct winusb_device_priv *priv = usbi_get_device_priv(dev_handle->dev);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
 	HANDLE winusb_handle;
 	bool was_initialized;
 	int r;
@@ -5391,7 +5391,7 @@ static void hid_close(int sub_api, struct libusb_device_handle *dev_handle)
 static int hid_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
 {
 	struct winusb_device_handle_priv *handle_priv = get_winusb_device_handle_priv(dev_handle);
-	struct winusb_device_priv *priv = usbi_get_device_priv(dev_handle->dev);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
 
 	UNUSED(sub_api);
 	CHECK_HID_AVAILABLE;
@@ -5840,7 +5840,7 @@ static void composite_close(int sub_api, struct libusb_device_handle *dev_handle
 
 static int composite_initialize_interface(int sub_api, struct libusb_device_handle *dev_handle, uint8_t iface)
 {
-	struct winusb_device_priv *priv = usbi_get_device_priv(dev_handle->dev);
+	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
 
 	UNUSED(sub_api);
 	CHECK_SUPPORTED_API(priv->usb_interface[iface].apib, initialize_interface);
