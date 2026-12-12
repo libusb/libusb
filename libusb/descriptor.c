@@ -1384,7 +1384,10 @@ int API_EXPORTED libusb_get_string_descriptor_ascii(libusb_device_handle *dev_ha
 			data[idx] = '?'; /* non-ASCII */
 	}
 
-	data[idx] = 0; /* null-terminate string */
+	/* length <= 0 means the caller has no room, not even for the
+	 * terminator; do not write through the zero-length buffer. */
+	if (length > 0)
+		data[idx] = 0; /* null-terminate string */
 	return idx;
 }
 
