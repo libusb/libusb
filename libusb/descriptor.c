@@ -1345,8 +1345,12 @@ int API_EXPORTED libusb_get_string_descriptor_ascii(libusb_device_handle *dev_ha
 	 * more information.
 	 */
 
-	if (desc_index == 0)
+	if (desc_index == 0) {
 		return LIBUSB_ERROR_INVALID_PARAM;
+	}
+	if (length < 1) {
+		return LIBUSB_ERROR_INVALID_PARAM;
+	}
 
 	r = libusb_get_string_descriptor(dev_handle, 0, 0, str.buf, 4);
 	if (r < 0)
