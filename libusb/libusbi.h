@@ -1107,7 +1107,7 @@ struct usbi_os_backend {
 	 * platform-specific device handle for a device.
 	 *
 	 * Return:
-	 * - 0 on success
+	 * - LIBUSB_SUCCESS on success
 	 * - LIBUSB_ERROR_ACCESS if the user has insufficient permissions
 	 * - another LIBUSB_ERROR code on other failure
 	 *
@@ -1133,7 +1133,7 @@ struct usbi_os_backend {
 	 * handle for a device.
 	 *
 	 * Return:
-	 * - 0 on success
+	 * - LIBUSB_SUCCESS on success
 	 * - LIBUSB_ERROR_ACCESS if the user has insufficient permissions
 	 * - LIBUSB_ERROR_NO_DEVICE if the device has been disconnected since
 	 *   discovery
@@ -1224,7 +1224,7 @@ struct usbi_os_backend {
 	 *
 	 * This function must be non-blocking.
 	 * Return:
-	 * - 0 on success
+	 * - LIBUSB_SUCCESS on success
 	 * - LIBUSB_ERROR_NO_DEVICE if the device has been disconnected since it
 	 *   was opened
 	 * - LIBUSB_ERROR_NOT_SUPPORTED if the value cannot be retrieved without
