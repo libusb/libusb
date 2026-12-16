@@ -27,6 +27,7 @@ int windows_start_event_monitor(void);
 int windows_stop_event_monitor(void);
 
 void windows_initial_scan_devices(struct libusb_context *ctx);
+void windows_hotplug_poll(void);
 
 // Call with active_contexts_lock held
 void windows_remove_device(struct libusb_device *dev);
