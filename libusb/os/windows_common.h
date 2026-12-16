@@ -407,6 +407,9 @@ struct windows_context_priv {
 	HANDLE completion_port;
 	HANDLE completion_port_thread;
 	usbi_atomic_t completion_port_state; // enum windows_iocp_state
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+	bool initial_scan_started; // protected by active_contexts_lock
+#endif
 };
 
 union windows_device_priv {
