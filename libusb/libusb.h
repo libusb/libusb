@@ -118,6 +118,22 @@ typedef SSIZE_T ssize_t;
 #define LIBUSB_PACKED
 #endif /* __GNUC__ */
 
+/* Allows compiler checks on printf-like functions. */
+#if defined(__has_attribute)
+#define LIBUSB_HAS_FORMAT_ATTRIBUTE __has_attribute(__format__)
+#elif defined(__GNUC__)
+#define LIBUSB_HAS_FORMAT_ATTRIBUTE 1
+#else
+#define LIBUSB_HAS_FORMAT_ATTRIBUTE 0
+#endif
+
+#if LIBUSB_HAS_FORMAT_ATTRIBUTE
+#define LIBUSB_PRINTF_FORMAT(a, b) __attribute__ ((__format__ (__printf__, a, b)))
+#else
+#define LIBUSB_PRINTF_FORMAT(a, b) /**/
+#endif
+#undef LIBUSB_HAS_FORMAT_ATTRIBUTE
+
 /** \def LIBUSB_CALL
  * \ingroup libusb_misc
  * libusb's Windows calling convention.
