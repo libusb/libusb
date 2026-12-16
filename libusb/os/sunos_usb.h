@@ -25,6 +25,9 @@
 
 #include <libdevinfo.h>
 #include <pthread.h>
+#ifndef __cplusplus
+#include <stdalign.h>
+#endif
 #include "libusbi.h"
 
 #define	READ	0
@@ -50,7 +53,8 @@ typedef struct sunos_device_handle_priv {
 } sunos_dev_handle_priv_t;
 
 typedef	struct sunos_transfer_priv {
-	struct aiocb		aiocb;
+	/* The private data size must keep the following usbi_transfer aligned. */
+	alignas(struct usbi_transfer) struct aiocb aiocb;
 	struct libusb_transfer	*transfer;
 } sunos_xfer_priv_t;
 
