@@ -237,6 +237,8 @@ typedef RETURN_TYPE CONFIGRET;
 
 #define CR_SUCCESS	0x00000000
 
+#define CM_DEVCAP_UNIQUEID	0x00000010
+
 /* Devnode status flags (from cfg.h) */
 #define DN_STARTED	0x00000008	// Is currently configured
 #define DN_HAS_PROBLEM	0x00000400	// Need device installer
