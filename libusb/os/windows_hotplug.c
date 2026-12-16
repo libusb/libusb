@@ -515,6 +515,17 @@ static bool windows_refresh_device_list_for_all_ctx(void)
 	return pending;
 }
 
+// An application that detects device changes on its own can ask for the list
+// before the event thread has scanned.
+void windows_hotplug_poll(void)
+{
+	if (windows_refresh_device_list_for_all_ctx())
+	{
+		// Only the event thread can arm the retry timer: have it scan as well
+		PostMessage(windows_event_hwnd, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
+	}
+}
+
 // Run a scan and keep the retry timer in step with it. Event thread only.
 static void windows_scan_for_hotplug_events(HWND hwnd)
 {
