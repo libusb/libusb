@@ -2444,6 +2444,9 @@ static void libusb_set_log_cb_internal(libusb_context *ctx, libusb_log_cb cb,
  * If ENABLE_DEBUG_LOGGING is defined then per context callback function will
  * never be called.
  *
+ * The callback can run while libusb holds internal locks. It must not call
+ * back into libusb or wait for another thread that uses libusb.
+ *
  * Since version 1.0.23, \ref LIBUSB_API_VERSION >= 0x01000107
  *
  * \param ctx context on which to assign log handler, or NULL for the default
