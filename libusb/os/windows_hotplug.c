@@ -379,6 +379,8 @@ void windows_initial_scan_devices(struct libusb_context *ctx)
 
 	usbi_mutex_static_lock(&active_contexts_lock);
 
+	((struct windows_context_priv *)usbi_get_context_priv(ctx))->initial_scan_started = true;
+
 	int ret = windows_get_device_list(ctx);
 	if (ret != LIBUSB_SUCCESS)
 	{
@@ -493,6 +495,13 @@ static bool windows_refresh_device_list_for_all_ctx(void)
 	struct libusb_context *ctx;
 	for_each_context(ctx)
 	{
+		// libusb_init lists a context before windows_init has set its backend.
+		// The initial scan is still to come, so skipping it loses no change.
+		if (!((struct windows_context_priv *)usbi_get_context_priv(ctx))->initial_scan_started)
+		{
+			continue;
+		}
+
 		windows_refresh_device_list(ctx);
 
 		if (ctx_uses_winusb(ctx) && ctx_has_pending_announcement(ctx, NULL))
