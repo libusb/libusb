@@ -16,6 +16,11 @@ this repository. Put the result first. Use short, direct sentences. Use one
 term for one concept. Avoid idioms, slang, and ambiguous pronouns. Explain a
 technical term when the user might not know it.
 
+## Code Review
+
+For code reviews, follow-up reviews and merge assessments,
+read and follow the [code-review skill](.agents/skills/code-review/SKILL.md).
+
 ## Commit Authorship
 
 Every commit in this repository must be authored by a human (the contributor). No AI agent
