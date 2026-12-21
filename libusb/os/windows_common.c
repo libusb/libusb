@@ -1074,7 +1074,11 @@ const struct usbi_os_backend usbi_backend = {
 	windows_get_device_string,
 	windows_get_config_string,
 	windows_get_interface_string,
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+	windows_hotplug_poll,
+#else
 	NULL,	/* hotplug_poll */
+#endif
 	NULL,	/* wrap_sys_device */
 	windows_open,
 	windows_close,

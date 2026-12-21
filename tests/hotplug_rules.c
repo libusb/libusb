@@ -355,30 +355,39 @@ static struct libusb_device *attach_unplugged_pending_device(struct libusb_conte
 	return dev;
 }
 
-/* LIBUSB_HOTPLUG_ENUMERATE reports every attached device, including one whose
- * announcement is still withheld: a callback registered between two scans must
- * then also be told when that device is unplugged before its release. */
-static libusb_testlib_result test_enumerated_pending_device_reports_removal(void)
+/* libusb_get_device_list scans first, so that an application that detects
+ * device changes on its own gets no unplugged device. The removal is reported
+ * although the arrival was withheld: LIBUSB_HOTPLUG_ENUMERATE can have told a
+ * callback about the device. */
+static libusb_testlib_result test_device_list_is_refreshed(void)
 {
 	struct timeval no_wait = { 0, 0 };
 	libusb_context *ctx;
+	libusb_device **list = NULL;
+	ssize_t i, len = 0;
+	bool found = false;
 	int counts[2] = { 0, 0 };
-	int r = LIBUSB_ERROR_NO_MEM;
+	int r;
 
 	if (libusb_init_context(&ctx, NULL, 0) != LIBUSB_SUCCESS)
 		return TEST_STATUS_ERROR;
 
-	/* keeps the monitor from scanning in between */
+	r = libusb_hotplug_register_callback(ctx,
+		LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT,
+		0, FAKE_ID, FAKE_ID, LIBUSB_HOTPLUG_MATCH_ANY, count_events, counts, NULL);
+
 	usbi_mutex_static_lock(&active_contexts_lock);
-	if (attach_unplugged_pending_device(ctx) != NULL) {
-		r = libusb_hotplug_register_callback(ctx,
-			LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT,
-			LIBUSB_HOTPLUG_ENUMERATE, FAKE_ID, FAKE_ID, LIBUSB_HOTPLUG_MATCH_ANY,
-			count_events, counts, NULL);
-		if (r == LIBUSB_SUCCESS)
-			r = windows_rescan(ctx);
-	}
+	if (r == LIBUSB_SUCCESS && attach_unplugged_pending_device(ctx) == NULL)
+		r = LIBUSB_ERROR_NO_MEM;
 	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	if (r == LIBUSB_SUCCESS) {
+		len = libusb_get_device_list(ctx, &list);
+		r = len < 0 ? (int)len : LIBUSB_SUCCESS;
+	}
+	for (i = 0; i < len; i++)
+		found = found || list[i]->device_descriptor.idVendor == FAKE_ID;
+	libusb_free_device_list(list, 1);
 
 	if (r == LIBUSB_SUCCESS)
 		r = libusb_handle_events_timeout_completed(ctx, &no_wait, NULL);
@@ -387,12 +396,48 @@ static libusb_testlib_result test_enumerated_pending_device_reports_removal(void
 	if (r != LIBUSB_SUCCESS)
 		return TEST_STATUS_ERROR;
 
-	if (counts[0] != 1 || counts[1] != 1) {
-		libusb_testlib_logf("got %d arrivals and %d removals, expected 1 and 1", counts[0], counts[1]);
+	if (found || counts[0] != 0 || counts[1] != 1) {
+		libusb_testlib_logf("%s, got %d arrivals and %d removals, expected 0 and 1",
+			found ? "still listed" : "not listed", counts[0], counts[1]);
 		return TEST_STATUS_FAILURE;
 	}
 
 	return TEST_STATUS_SUCCESS;
+}
+
+/* libusb_init lists a context before the backend has set it up. A scan from
+ * another thread must leave it alone until then. */
+static libusb_testlib_result test_context_being_created_is_skipped(void)
+{
+	libusb_context *ctx, *new_ctx;
+	libusb_device **list = NULL;
+	ssize_t len;
+
+	if (libusb_init_context(&ctx, NULL, 0) != LIBUSB_SUCCESS)
+		return TEST_STATUS_ERROR;
+
+	new_ctx = (libusb_context *)calloc(1, PTR_ALIGN(sizeof(*new_ctx)) + usbi_backend.context_priv_size);
+	if (new_ctx == NULL) {
+		libusb_exit(ctx);
+		return TEST_STATUS_ERROR;
+	}
+
+	usbi_mutex_static_lock(&active_contexts_lock);
+	list_add(&new_ctx->list, &active_contexts_list);
+	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	/* crashes on the missing backend if the new context is scanned */
+	len = libusb_get_device_list(ctx, &list);
+	libusb_free_device_list(list, 1);
+
+	usbi_mutex_static_lock(&active_contexts_lock);
+	list_del(&new_ctx->list);
+	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	free(new_ctx);
+	libusb_exit(ctx);
+
+	return len < 0 ? TEST_STATUS_ERROR : TEST_STATUS_SUCCESS;
 }
 
 /* During libusb_init no event can be queued yet, so nothing would drop the
@@ -488,6 +533,69 @@ static libusb_testlib_result test_replaced_device_reports_removal(void)
 	return TEST_STATUS_SUCCESS;
 }
 
+/* Every scan sets the interface paths of a composite device again, and
+ * libusb_get_device_list scans. Other threads can read a path at that time,
+ * so the pointer of an unchanged path must stay. This needs an attached
+ * composite device with a function that is not HID. */
+static libusb_testlib_result test_unchanged_interface_path_is_kept(void)
+{
+	libusb_context *ctx;
+	struct libusb_device *dev, *composite = NULL;
+	libusb_device **list = NULL;
+	char **slot = NULL;
+	const char *path = NULL;
+	ssize_t len;
+	bool kept;
+	int i;
+
+	if (libusb_init_context(&ctx, NULL, 0) != LIBUSB_SUCCESS)
+		return TEST_STATUS_ERROR;
+
+	usbi_mutex_static_lock(&active_contexts_lock);
+	for_each_device(ctx, dev) {
+		struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
+
+		if (!priv->initialized || priv->apib->id != USB_API_COMPOSITE)
+			continue;
+		for (i = 0; i < USB_MAXINTERFACES && slot == NULL; i++) {
+			if (priv->usb_interface[i].path != NULL && priv->usb_interface[i].apib->id != USB_API_HID)
+				slot = &priv->usb_interface[i].path;
+		}
+		if (slot != NULL) {
+			composite = libusb_ref_device(dev);
+			path = *slot;
+			break;
+		}
+	}
+	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	if (composite == NULL) {
+		libusb_exit(ctx);
+		libusb_testlib_logf("no composite USB device with a function that is not HID attached");
+		return TEST_STATUS_SKIP;
+	}
+
+	len = libusb_get_device_list(ctx, &list);
+	libusb_free_device_list(list, 1);
+
+	usbi_mutex_static_lock(&active_contexts_lock);
+	kept = *slot == path;
+	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	libusb_unref_device(composite);
+	libusb_exit(ctx);
+
+	if (len < 0)
+		return TEST_STATUS_ERROR;
+
+	if (!kept) {
+		libusb_testlib_logf("the scan replaced an unchanged interface path");
+		return TEST_STATUS_FAILURE;
+	}
+
+	return TEST_STATUS_SUCCESS;
+}
+
 static const libusb_testlib_test tests[] = {
 	{ "usable_is_announced", &test_usable_is_announced },
 	{ "never_usable_is_not_waited_for", &test_never_usable_is_not_waited_for },
@@ -496,9 +604,11 @@ static const libusb_testlib_test tests[] = {
 	{ "settled_needs_a_newer_scan", &test_settled_needs_a_newer_scan },
 	{ "still_coming_up_stays_withheld", &test_still_coming_up_stays_withheld },
 	{ "ceiling_is_per_device", &test_ceiling_is_per_device },
-	{ "enumerated_pending_device_reports_removal", &test_enumerated_pending_device_reports_removal },
+	{ "device_list_is_refreshed", &test_device_list_is_refreshed },
+	{ "context_being_created_is_skipped", &test_context_being_created_is_skipped },
 	{ "removal_during_init_does_not_leak", &test_removal_during_init_does_not_leak },
 	{ "replaced_device_reports_removal", &test_replaced_device_reports_removal },
+	{ "unchanged_interface_path_is_kept", &test_unchanged_interface_path_is_kept },
 	LIBUSB_NULL_TEST
 };
 
