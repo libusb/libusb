@@ -332,6 +332,11 @@ static int usbdk_get_device_list(struct libusb_context *ctx, struct discovered_d
 			continue;
 
 		dev = usbi_get_device_by_session_id(ctx, session_id);
+		if (dev != NULL && !_discdevs) {
+			// A scan without a list has nothing that takes over this reference
+			libusb_unref_device(dev);
+			continue;
+		}
 		if (dev == NULL) {
 			dev = usbi_alloc_device(ctx, session_id);
 			if (dev == NULL) {
