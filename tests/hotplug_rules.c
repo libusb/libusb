@@ -533,6 +533,69 @@ static libusb_testlib_result test_replaced_device_reports_removal(void)
 	return TEST_STATUS_SUCCESS;
 }
 
+/* Every scan sets the interface paths of a composite device again, and
+ * libusb_get_device_list scans. Other threads can read a path at that time,
+ * so the pointer of an unchanged path must stay. This needs an attached
+ * composite device with a function that is not HID. */
+static libusb_testlib_result test_unchanged_interface_path_is_kept(void)
+{
+	libusb_context *ctx;
+	struct libusb_device *dev, *composite = NULL;
+	libusb_device **list = NULL;
+	char **slot = NULL;
+	const char *path = NULL;
+	ssize_t len;
+	bool kept;
+	int i;
+
+	if (libusb_init_context(&ctx, NULL, 0) != LIBUSB_SUCCESS)
+		return TEST_STATUS_ERROR;
+
+	usbi_mutex_static_lock(&active_contexts_lock);
+	for_each_device(ctx, dev) {
+		struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
+
+		if (!priv->initialized || priv->apib->id != USB_API_COMPOSITE)
+			continue;
+		for (i = 0; i < USB_MAXINTERFACES && slot == NULL; i++) {
+			if (priv->usb_interface[i].path != NULL && priv->usb_interface[i].apib->id != USB_API_HID)
+				slot = &priv->usb_interface[i].path;
+		}
+		if (slot != NULL) {
+			composite = libusb_ref_device(dev);
+			path = *slot;
+			break;
+		}
+	}
+	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	if (composite == NULL) {
+		libusb_exit(ctx);
+		libusb_testlib_logf("no composite USB device with a function that is not HID attached");
+		return TEST_STATUS_SKIP;
+	}
+
+	len = libusb_get_device_list(ctx, &list);
+	libusb_free_device_list(list, 1);
+
+	usbi_mutex_static_lock(&active_contexts_lock);
+	kept = *slot == path;
+	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	libusb_unref_device(composite);
+	libusb_exit(ctx);
+
+	if (len < 0)
+		return TEST_STATUS_ERROR;
+
+	if (!kept) {
+		libusb_testlib_logf("the scan replaced an unchanged interface path");
+		return TEST_STATUS_FAILURE;
+	}
+
+	return TEST_STATUS_SUCCESS;
+}
+
 static const libusb_testlib_test tests[] = {
 	{ "usable_is_announced", &test_usable_is_announced },
 	{ "never_usable_is_not_waited_for", &test_never_usable_is_not_waited_for },
@@ -545,6 +608,7 @@ static const libusb_testlib_test tests[] = {
 	{ "context_being_created_is_skipped", &test_context_being_created_is_skipped },
 	{ "removal_during_init_does_not_leak", &test_removal_during_init_does_not_leak },
 	{ "replaced_device_reports_removal", &test_replaced_device_reports_removal },
+	{ "unchanged_interface_path_is_kept", &test_unchanged_interface_path_is_kept },
 	LIBUSB_NULL_TEST
 };
 

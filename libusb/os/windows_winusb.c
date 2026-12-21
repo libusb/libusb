@@ -1948,8 +1948,14 @@ static int set_composite_interface(struct libusb_context *ctx, struct libusb_dev
 			r = LIBUSB_ERROR_ACCESS;
 			goto out;
 		}
-		// In other cases, just use the latest data
-		safe_free(priv->usb_interface[interface_number].path);
+		// In other cases, just use the latest data. Keep the pointer of an
+		// unchanged path: some readers check it without interface_lock.
+		if (strcmp(priv->usb_interface[interface_number].path, dev_interface_path) == 0) {
+			free(dev_interface_path);
+			dev_interface_path = priv->usb_interface[interface_number].path;
+		} else {
+			safe_free(priv->usb_interface[interface_number].path);
+		}
 	}
 
 	usbi_dbg(ctx, "interface[%d] = %s", interface_number, dev_interface_path);
@@ -3478,10 +3484,16 @@ static int winusb_get_active_config_descriptor(struct libusb_device *dev, void *
 static int winusb_open(struct libusb_device_handle *dev_handle)
 {
 	struct winusb_device_priv *priv = (struct winusb_device_priv *)usbi_get_device_priv(dev_handle->dev);
+	int r;
 
 	CHECK_SUPPORTED_API(priv->apib, open);
 
-	return priv->apib->open(SUB_API_NOTSET, dev_handle);
+	// A scan on another thread can replace priv->usb_interface[].path
+	usbi_mutex_lock(&priv->interface_lock);
+	r = priv->apib->open(SUB_API_NOTSET, dev_handle);
+	usbi_mutex_unlock(&priv->interface_lock);
+
+	return r;
 }
 
 static void winusb_close(struct libusb_device_handle *dev_handle)
