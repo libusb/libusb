@@ -510,6 +510,133 @@ static libusb_testlib_result test_usbdk_is_refused(void)
 	return TEST_STATUS_SUCCESS;
 }
 
+/* What a scan did with a device after a test changed its arrival date */
+struct restart_outcome {
+	int removals; /* DEVICE_LEFT events for its VID and PID */
+	bool kept; /* the scan did not replace it */
+	long refs; /* references left on it, the one of the test excluded */
+	int old_bus, new_bus; /* new_bus is -1 if no device took its place */
+};
+
+/* Scans after changing the arrival date that libusb remembers for one attached
+ * device: a root hub, or a device that is not a hub. The date becomes another
+ * date, or unknown. */
+static libusb_testlib_result rescan_with_arrival_date(bool root_hub, bool known,
+	struct restart_outcome *outcome)
+{
+	struct timeval no_wait = { 0, 0 };
+	libusb_context *ctx;
+	struct libusb_device *dev, *old = NULL, *found;
+	struct winusb_device_priv *priv = NULL;
+	int counts[2] = { 0, 0 };
+	int r = LIBUSB_SUCCESS;
+
+	if (libusb_init_context(&ctx, NULL, 0) != LIBUSB_SUCCESS)
+		return TEST_STATUS_ERROR;
+
+	usbi_mutex_static_lock(&active_contexts_lock);
+	for_each_device(ctx, dev) {
+		priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
+		if (priv->initialized && (root_hub ? priv->root_hub : priv->apib->id != USB_API_HUB) &&
+				(priv->arrival_date.dwLowDateTime | priv->arrival_date.dwHighDateTime) != 0) {
+			old = libusb_ref_device(dev);
+			break;
+		}
+	}
+	if (old != NULL) {
+		if (known)
+			priv->arrival_date.dwLowDateTime ^= 1;
+		else
+			memset(&priv->arrival_date, 0, sizeof(priv->arrival_date));
+		r = libusb_hotplug_register_callback(ctx, LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT, 0,
+			old->device_descriptor.idVendor, old->device_descriptor.idProduct,
+			LIBUSB_HOTPLUG_MATCH_ANY, count_events, counts, NULL);
+		if (r == LIBUSB_SUCCESS)
+			r = windows_rescan(ctx);
+		found = usbi_get_device_by_session_id(ctx, old->session_data);
+		outcome->kept = (found == old);
+		outcome->old_bus = old->bus_number;
+		outcome->new_bus = (found != NULL) ? found->bus_number : -1;
+		libusb_unref_device(found);
+	}
+	usbi_mutex_static_unlock(&active_contexts_lock);
+
+	if (old == NULL) {
+		libusb_exit(ctx);
+		libusb_testlib_logf("no suitable USB device with an arrival date attached");
+		return TEST_STATUS_SKIP;
+	}
+
+	if (r == LIBUSB_SUCCESS)
+		r = libusb_handle_events_timeout_completed(ctx, &no_wait, NULL);
+	outcome->removals = counts[1];
+	outcome->refs = (long)usbi_atomic_load(&old->refcnt) - 1;
+	libusb_unref_device(old);
+	libusb_exit(ctx);
+
+	return (r == LIBUSB_SUCCESS) ? TEST_STATUS_SUCCESS : TEST_STATUS_ERROR;
+}
+
+/* A device that restarts keeps its instance ID, so the scan finds the libusb
+ * device it had before, and nothing but the arrival date shows that Windows
+ * enumerated it again: the old device must be reported as gone, released, and
+ * replaced. */
+static libusb_testlib_result test_restarted_device_is_replaced(void)
+{
+	struct restart_outcome o;
+	libusb_testlib_result result = rescan_with_arrival_date(false, true, &o);
+
+	if (result != TEST_STATUS_SUCCESS)
+		return result;
+
+	if (o.removals != 1 || o.kept || o.refs != 0) {
+		libusb_testlib_logf("got %d removals, device %s, %ld references left, expected 1, replaced and 0",
+			o.removals, o.kept ? "kept" : "replaced", o.refs);
+		return TEST_STATUS_FAILURE;
+	}
+
+	return TEST_STATUS_SUCCESS;
+}
+
+/* Where Windows gives no arrival date, a scan has nothing to compare: it must
+ * keep the device, not replace it on every scan. */
+static libusb_testlib_result test_unknown_arrival_date_keeps_device(void)
+{
+	struct restart_outcome o;
+	libusb_testlib_result result = rescan_with_arrival_date(false, false, &o);
+
+	if (result != TEST_STATUS_SUCCESS)
+		return result;
+
+	if (o.removals != 0 || !o.kept) {
+		libusb_testlib_logf("got %d removals, device %s, expected 0 and kept",
+			o.removals, o.kept ? "kept" : "replaced");
+		return TEST_STATUS_FAILURE;
+	}
+
+	return TEST_STATUS_SUCCESS;
+}
+
+/* The scan counts the buses it meets. A root hub that it replaces must not be
+ * counted twice, or its new device, and the buses after it, get another
+ * number. */
+static libusb_testlib_result test_restarted_root_hub_keeps_bus_number(void)
+{
+	struct restart_outcome o;
+	libusb_testlib_result result = rescan_with_arrival_date(true, true, &o);
+
+	if (result != TEST_STATUS_SUCCESS)
+		return result;
+
+	if (o.kept || o.new_bus != o.old_bus) {
+		libusb_testlib_logf("root hub %s, bus %d became bus %d, expected replaced and the same bus",
+			o.kept ? "kept" : "replaced", o.old_bus, o.new_bus);
+		return TEST_STATUS_FAILURE;
+	}
+
+	return TEST_STATUS_SUCCESS;
+}
+
 static const libusb_testlib_test tests[] = {
 	{ "usbdk_is_refused", &test_usbdk_is_refused },
 	{ "usable_is_announced", &test_usable_is_announced },
@@ -522,6 +649,9 @@ static const libusb_testlib_test tests[] = {
 	{ "enumerated_pending_device_reports_removal", &test_enumerated_pending_device_reports_removal },
 	{ "removal_during_init_does_not_leak", &test_removal_during_init_does_not_leak },
 	{ "replaced_device_reports_removal", &test_replaced_device_reports_removal },
+	{ "restarted_device_is_replaced", &test_restarted_device_is_replaced },
+	{ "unknown_arrival_date_keeps_device", &test_unknown_arrival_date_keeps_device },
+	{ "restarted_root_hub_keeps_bus_number", &test_restarted_root_hub_keeps_bus_number },
 	LIBUSB_NULL_TEST
 };
 
