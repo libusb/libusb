@@ -488,7 +488,30 @@ static libusb_testlib_result test_replaced_device_reports_removal(void)
 	return TEST_STATUS_SUCCESS;
 }
 
+/* libusb_init fills the device list through the WinUSB backend, so a context
+ * must not switch to UsbDk, which keeps other private data for each device.
+ * This can only fail on a computer with UsbDk installed. */
+static libusb_testlib_result test_usbdk_is_refused(void)
+{
+	libusb_context *ctx;
+	int r;
+
+	if (libusb_init_context(&ctx, NULL, 0) != LIBUSB_SUCCESS)
+		return TEST_STATUS_ERROR;
+
+	r = libusb_set_option(ctx, LIBUSB_OPTION_USE_USBDK);
+	libusb_exit(ctx);
+
+	if (r != LIBUSB_ERROR_NOT_FOUND) {
+		libusb_testlib_logf("got %s, expected LIBUSB_ERROR_NOT_FOUND", libusb_error_name(r));
+		return TEST_STATUS_FAILURE;
+	}
+
+	return TEST_STATUS_SUCCESS;
+}
+
 static const libusb_testlib_test tests[] = {
+	{ "usbdk_is_refused", &test_usbdk_is_refused },
 	{ "usable_is_announced", &test_usable_is_announced },
 	{ "never_usable_is_not_waited_for", &test_never_usable_is_not_waited_for },
 	{ "usability_needs_a_known_driver", &test_usability_needs_a_known_driver },

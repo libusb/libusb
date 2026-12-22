@@ -591,6 +591,12 @@ static int windows_init(struct libusb_context *ctx)
 			goto init_exit;
 		winusb_backend_init = true;
 
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+		// The initial scan fills the device list through the WinUSB backend
+		// before a context can select UsbDk, which keeps other private data
+		// for each device
+		usbi_info(ctx, "UsbDk backend is not available in builds with hotplug support");
+#else
 		r = usbdk_backend.init(ctx);
 		if (r == LIBUSB_SUCCESS) {
 			usbi_dbg(ctx, "UsbDk backend is available");
@@ -599,6 +605,7 @@ static int windows_init(struct libusb_context *ctx)
 			usbi_info(ctx, "UsbDk backend is not available");
 			// Do not report this as an error
 		}
+#endif
 	}
 
 	// By default, new contexts will use the WinUSB backend

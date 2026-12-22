@@ -1676,6 +1676,10 @@ enum libusb_option {
 	 * This option should be set at initialization with libusb_init_context()
 	 * otherwise unspecified behavior may occur.
 	 *
+	 * UsbDk is not available if libusb for Windows was built with hotplug
+	 * support, see \ref LIBUSB_CAP_HAS_HOTPLUG. Setting this option then
+	 * fails with \ref LIBUSB_ERROR_NOT_FOUND.
+	 *
 	 * Only valid on Windows. Ignored on all other platforms.
 	 */
 	LIBUSB_OPTION_USE_USBDK = 1,
