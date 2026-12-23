@@ -2214,6 +2214,7 @@ exit:
  */
 static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_devs **_discdevs)
 {
+	struct windows_context_priv *ctx_priv = (struct windows_context_priv *)usbi_get_context_priv(ctx);
 	struct discovered_devs *discdevs;
 	HDEVINFO *dev_info, dev_info_intf, dev_info_enum;
 	SP_DEVINFO_DATA dev_info_data;
@@ -2298,6 +2299,11 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 		free((void *)guid_list);
 		return LIBUSB_ERROR_OTHER;
 	}
+
+	// Without hotplug support an application can enumerate from several
+	// threads. Two enumerations must not both create, or both replace, the
+	// device of a session: the context would hold two devices for it
+	usbi_mutex_lock(&ctx_priv->scan_lock);
 
 	for (pass = 0; ((pass < nb_guids) && (r == LIBUSB_SUCCESS)); pass++) {
 		pass_type = MIN(pass, EXT_PASS);
@@ -2521,19 +2527,19 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 
 					priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
 
+					// The GEN pass runs after the passes that set the interface
+					// path: a device that it put in place of another would have no
+					// path. So it compares the date only for a device without a
+					// path, and a later change waits for the next enumeration
 					if (strcmp(priv->dev_id, dev_id) != 0 ||
 							!usbi_guid_equal(&priv->class_guid, &dev_info_data.ClassGuid) ||
-							device_arrived_again(priv, dev_info_data.DevInst)) {
+							((pass != GEN_PASS || priv->path == NULL) &&
+							 device_arrived_again(priv, dev_info_data.DevInst))) {
 						usbi_dbg(ctx, "device instance ID, class GUID or arrival date for session [%lX] changed", session_id);
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
 						windows_remove_device(dev);
 #else
-						// Concurrent enumerations can all find the change, and a
-						// device must leave the list only once
-						usbi_mutex_lock(&priv->interface_lock);
-						if (usbi_atomic_load(&dev->attached))
-							usbi_detach_device(dev);
-						usbi_mutex_unlock(&priv->interface_lock);
+						usbi_detach_device(dev);
 #endif
 						libusb_unref_device(dev); // the ref taken by the session lookup
 						goto alloc_device;
@@ -2706,6 +2712,8 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 			}
 		}
 	}
+
+	usbi_mutex_unlock(&ctx_priv->scan_lock);
 
 	pSetupDiDestroyDeviceInfoList(dev_info_intf);
 
