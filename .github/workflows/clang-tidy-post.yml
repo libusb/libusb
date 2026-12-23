@@ -1,0 +1,54 @@
+name: clang-tidy-post
+
+on:
+  workflow_run:
+    workflows: ["clang-tidy-review"]
+    types:
+      - completed
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  build:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: clang-tidy-review
+          path: ${{ runner.temp }}/clang-tidy-review
+      - name: Prepare advisory comments for the source PR
+        id: review
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" |
+            jq 'map(select(.head.repo.full_name == env.HEAD_REPO and .head.sha == env.HEAD_SHA)) |
+                if length == 1 then {pr_number: .[0].number} else empty end' > clang-tidy-review-metadata.json
+          if [ ! -s clang-tidy-review-metadata.json ]; then exit 0; fi
+
+          review="$RUNNER_TEMP/clang-tidy-review/clang-tidy-review-output.json"
+          test -f "$review"
+          test ! -L "$review"
+          test "$(stat -c %s "$review")" -le 1048576
+          # Keep the diagnostic; fix suggestions can use incorrect offsets after non-ASCII text.
+          jq '{event: "COMMENT", body: "clang-tidy reported warnings", comments:
+               [.comments[]? | {path, line: (.start_line // .line), side: "RIGHT", body: (.body | split("\n")[0])}]}' \
+            "$review" > clang-tidy-review-output.json
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - uses: ZedThree/clang-tidy-review/post@v0.23.1
+        if: steps.review.outputs.ready == 'true'
+        with:
+          lgtm_comment_body: '' # An empty string means it won't post a LGTM message
+          annotations: false
+          max_comments: 10
+          num_comments_as_exitcode: 'false'
