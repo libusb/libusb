@@ -736,7 +736,7 @@ static int read_sysfs_attr(struct libusb_context *ctx,
 		/* Certain attributes (e.g. bConfigurationValue) are not
 		 * populated if the device is not configured. */
 		*value_p = -1;
-		return 0;
+		return LIBUSB_SUCCESS;
 	}
 
 	/* The kernel does *not* NUL-terminate the string, but every attribute
@@ -778,7 +778,7 @@ static int read_sysfs_attr(struct libusb_context *ctx,
 	}
 
 	*value_p = (int)value;
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 static int sysfs_scan_device(struct libusb_context *ctx, const char *devname)
@@ -910,7 +910,7 @@ static int parse_config_descriptors(struct libusb_device *dev)
 	num_configs = device_desc->bNumConfigurations;
 
 	if (num_configs == 0)
-		return 0;	/* no configurations? */
+		return LIBUSB_SUCCESS;	/* no configurations? */
 
 	priv->config_descriptors = (struct config_descriptor *)malloc(num_configs * sizeof(priv->config_descriptors[0]));
 	if (!priv->config_descriptors)
@@ -1062,7 +1062,6 @@ static int usbfs_get_active_config(struct libusb_device *dev, int fd)
 {
 	struct linux_device_priv *priv = (struct linux_device_priv *)usbi_get_device_priv(dev);
 	uint8_t active_config = 0;
-	int r;
 
 	struct usbfs_ctrltransfer ctrl = {
 		.bmRequestType = LIBUSB_ENDPOINT_IN,
@@ -1074,8 +1073,7 @@ static int usbfs_get_active_config(struct libusb_device *dev, int fd)
 		.data = &active_config
 	};
 
-	r = ioctl(fd, IOCTL_USBFS_CONTROL, &ctrl);
-	if (r < 0) {
+	if (ioctl(fd, IOCTL_USBFS_CONTROL, &ctrl) < 0) {
 		if (errno == ENODEV)
 			return LIBUSB_ERROR_NO_DEVICE;
 
@@ -1451,7 +1449,7 @@ static int usbfs_scan_busdir(struct libusb_context *ctx, uint8_t busnum)
 			continue;
 		}
 
-		r = 0;
+		r = LIBUSB_SUCCESS;
 	}
 
 	closedir(dir);
@@ -1463,7 +1461,7 @@ static int usbfs_get_device_list(struct libusb_context *ctx)
 	struct dirent *entry;
 	DIR *buses;
 	uint8_t busnum, devaddr;
-	int r = 0;
+	int r = LIBUSB_SUCCESS;
 
 	if (usbdev_names)
 		buses = opendir(USBDEV_PATH);
@@ -1692,7 +1690,7 @@ static int op_get_configuration(struct libusb_device_handle *handle,
 
 	*config = (uint8_t)active_config;
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 static int op_set_configuration(struct libusb_device_handle *handle, int config)

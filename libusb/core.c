@@ -1418,7 +1418,7 @@ void API_EXPORTED libusb_unref_device(libusb_device *dev)
  * \param sys_dev the platform-specific system device handle
  * \param dev_handle output location for the returned device handle pointer. Only
  * populated when the return code is 0.
- * \returns 0 on success
+ * \returns \ref LIBUSB_SUCCESS on success
  * \returns \ref LIBUSB_ERROR_NO_MEM on memory allocation failure
  * \returns \ref LIBUSB_ERROR_ACCESS if the user has insufficient permissions
  * \returns \ref LIBUSB_ERROR_NOT_SUPPORTED if the operation is not supported on this
@@ -1458,7 +1458,7 @@ int API_EXPORTED libusb_wrap_sys_device(libusb_context *ctx, intptr_t sys_dev,
 	usbi_mutex_unlock(&ctx->open_devs_lock);
 	*dev_handle = _dev_handle;
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 /** \ingroup libusb_dev
@@ -1474,7 +1474,7 @@ int API_EXPORTED libusb_wrap_sys_device(libusb_context *ctx, intptr_t sys_dev,
  * \param dev the device to open
  * \param dev_handle output location for the returned device handle pointer. Only
  * populated when the return code is 0.
- * \returns 0 on success
+ * \returns \ref LIBUSB_SUCCESS on success
  * \returns \ref LIBUSB_ERROR_NO_MEM on memory allocation failure
  * \returns \ref LIBUSB_ERROR_ACCESS if the user has insufficient permissions
  * \returns \ref LIBUSB_ERROR_NO_DEVICE if the device has been disconnected
@@ -1515,7 +1515,7 @@ int API_EXPORTED libusb_open(libusb_device *dev,
 	usbi_mutex_unlock(&ctx->open_devs_lock);
 	*dev_handle = _dev_handle;
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 /** \ingroup libusb_dev
@@ -1720,7 +1720,7 @@ libusb_device * LIBUSB_CALL libusb_get_device(libusb_device_handle *dev_handle)
  * \param dev_handle a device handle
  * \param config output location for the bConfigurationValue of the active
  * configuration (only valid for return code 0)
- * \returns 0 on success
+ * \returns \ref LIBUSB_SUCCESS on success
  * \returns \ref LIBUSB_ERROR_NO_DEVICE if the device has been disconnected
  * \returns another LIBUSB_ERROR code on other failure
  */
@@ -1740,7 +1740,7 @@ int API_EXPORTED libusb_get_configuration(libusb_device_handle *dev_handle,
 		r = libusb_control_transfer(dev_handle, LIBUSB_ENDPOINT_IN,
 			LIBUSB_REQUEST_GET_CONFIGURATION, 0, 0, &tmp, 1, 1000);
 		if (r == 1) {
-			r = 0;
+			r = LIBUSB_SUCCESS;
 		} else if (r == 0) {
 			usbi_err(ctx, "zero bytes returned in ctrl transfer?");
 			r = LIBUSB_ERROR_IO;
@@ -1749,7 +1749,7 @@ int API_EXPORTED libusb_get_configuration(libusb_device_handle *dev_handle,
 		}
 	}
 
-	if (r == 0) {
+	if (r == LIBUSB_SUCCESS) {
 		usbi_dbg(ctx, "active config %u", tmp);
 		*config = (int)tmp;
 	}
