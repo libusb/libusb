@@ -206,7 +206,7 @@ int usbi_arm_timer(usbi_timer_t *timer, const struct timespec *timeout)
 		return LIBUSB_ERROR_OTHER;
 	}
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 int usbi_disarm_timer(usbi_timer_t *timer)
@@ -218,7 +218,7 @@ int usbi_disarm_timer(usbi_timer_t *timer)
 		return LIBUSB_ERROR_OTHER;
 	}
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 #endif
 

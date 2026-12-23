@@ -24,6 +24,7 @@ init_context_SOURCES = init_context.c testlib.c
 iad_SOURCES = iad.c
 iad_LDADD =
 macos_SOURCES = macos.c testlib.c
+hotplug_rules_SOURCES = hotplug_rules.c testlib.c
 testcore_SOURCES = testcore.c
 
 stress_mt_CFLAGS = $(AM_CFLAGS) $(THREAD_CFLAGS)
@@ -57,6 +58,11 @@ endif
 if OS_DARWIN
 noinst_PROGRAMS += macos
 TESTS += macos
+endif
+
+if OS_WINDOWS
+noinst_PROGRAMS += hotplug_rules
+TESTS += hotplug_rules
 endif
 
 if BUILD_UMOCKDEV_TEST

@@ -247,7 +247,20 @@ struct winusb_device_priv {
 	bool initialized;
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
 	bool seen_during_scan; // set true for each device encountered during windows_get_device_list
-	bool seen_before_scan; // set true for each device encountered before windows_get_device_list
+	// DEVICE_ARRIVED is withheld until a scan proves the device usable, or
+	// proves that nothing usable is coming; the device stays attached so
+	// its child devnodes keep resolving to it (windows_resolve_pending_announcements)
+	bool announce_pending;
+	// Driver stack seen fully settled by an earlier scan: the interface paths
+	// the next scan finds are then all there will be
+	bool settled_observed;
+	// GetTickCount() tick at which this device's announcement was first
+	// withheld: the give-up ceiling is counted per device, not for the
+	// monitor as a whole. A 32-bit tick because usbi_get_device_priv() only
+	// guarantees pointer alignment, so a 64-bit field can straddle an 8-byte
+	// boundary on Win32. Only read while announce_pending is set, which is
+	// where it is written, so it needs no unarmed value.
+	DWORD pending_since;
 #endif
 	bool root_hub;
 	uint8_t active_config;
@@ -394,6 +407,9 @@ struct windows_context_priv {
 	HANDLE completion_port;
 	HANDLE completion_port_thread;
 	usbi_atomic_t completion_port_state; // enum windows_iocp_state
+#if defined(LIBUSB_WINDOWS_HOTPLUG)
+	bool initial_scan_started; // protected by active_contexts_lock
+#endif
 };
 
 union windows_device_priv {

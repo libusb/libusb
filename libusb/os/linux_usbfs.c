@@ -736,7 +736,7 @@ static int read_sysfs_attr(struct libusb_context *ctx,
 		/* Certain attributes (e.g. bConfigurationValue) are not
 		 * populated if the device is not configured. */
 		*value_p = -1;
-		return 0;
+		return LIBUSB_SUCCESS;
 	}
 
 	/* The kernel does *not* NUL-terminate the string, but every attribute
@@ -778,7 +778,7 @@ static int read_sysfs_attr(struct libusb_context *ctx,
 	}
 
 	*value_p = (int)value;
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 static int sysfs_scan_device(struct libusb_context *ctx, const char *devname)
@@ -910,7 +910,7 @@ static int parse_config_descriptors(struct libusb_device *dev)
 	num_configs = device_desc->bNumConfigurations;
 
 	if (num_configs == 0)
-		return 0;	/* no configurations? */
+		return LIBUSB_SUCCESS;	/* no configurations? */
 
 	priv->config_descriptors = (struct config_descriptor *)malloc(num_configs * sizeof(priv->config_descriptors[0]));
 	if (!priv->config_descriptors)
@@ -1062,7 +1062,6 @@ static int usbfs_get_active_config(struct libusb_device *dev, int fd)
 {
 	struct linux_device_priv *priv = (struct linux_device_priv *)usbi_get_device_priv(dev);
 	uint8_t active_config = 0;
-	int r;
 
 	struct usbfs_ctrltransfer ctrl = {
 		.bmRequestType = LIBUSB_ENDPOINT_IN,
@@ -1074,8 +1073,7 @@ static int usbfs_get_active_config(struct libusb_device *dev, int fd)
 		.data = &active_config
 	};
 
-	r = ioctl(fd, IOCTL_USBFS_CONTROL, &ctrl);
-	if (r < 0) {
+	if (ioctl(fd, IOCTL_USBFS_CONTROL, &ctrl) < 0) {
 		if (errno == ENODEV)
 			return LIBUSB_ERROR_NO_DEVICE;
 
@@ -1451,7 +1449,7 @@ static int usbfs_scan_busdir(struct libusb_context *ctx, uint8_t busnum)
 			continue;
 		}
 
-		r = 0;
+		r = LIBUSB_SUCCESS;
 	}
 
 	closedir(dir);
@@ -1463,7 +1461,7 @@ static int usbfs_get_device_list(struct libusb_context *ctx)
 	struct dirent *entry;
 	DIR *buses;
 	uint8_t busnum, devaddr;
-	int r = 0;
+	int r = LIBUSB_SUCCESS;
 
 	if (usbdev_names)
 		buses = opendir(USBDEV_PATH);
@@ -1692,7 +1690,7 @@ static int op_get_configuration(struct libusb_device_handle *handle,
 
 	*config = (uint8_t)active_config;
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 static int op_set_configuration(struct libusb_device_handle *handle, int config)
@@ -2213,6 +2211,7 @@ static int submit_bulk_transfer(struct usbi_transfer *itransfer)
 	urbs = (struct usbfs_urb *)calloc(num_urbs, sizeof(*urbs));
 	if (!urbs)
 		return LIBUSB_ERROR_NO_MEM;
+
 	tpriv->urbs = urbs;
 	tpriv->num_urbs = num_urbs;
 	tpriv->num_retired = 0;
@@ -2304,16 +2303,16 @@ static int submit_bulk_transfer(struct usbi_transfer *itransfer)
 
 		/* If we completed short then don't try to discard. */
 		if (tpriv->reap_action == COMPLETED_EARLY)
-			return 0;
+			return LIBUSB_SUCCESS;
 
 		discard_urbs(itransfer, 0, i);
 
 		usbi_dbg(usbi_transfer_ctx(transfer), "reporting successful submission but waiting for %d "
 			 "discards before reporting error", i);
-		return 0;
+		return LIBUSB_SUCCESS;
 	}
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 static int submit_iso_transfer(struct usbi_transfer *itransfer)
@@ -2457,10 +2456,10 @@ static int submit_iso_transfer(struct usbi_transfer *itransfer)
 
 		usbi_dbg(usbi_transfer_ctx(transfer), "reporting successful submission but waiting for %d "
 			 "discards before reporting error", i);
-		return 0;
+		return LIBUSB_SUCCESS;
 	}
 
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 static int submit_control_transfer(struct usbi_transfer *itransfer)
@@ -2471,7 +2470,6 @@ static int submit_control_transfer(struct usbi_transfer *itransfer)
 	struct linux_device_handle_priv *hpriv =
 		(struct linux_device_handle_priv *)usbi_get_device_handle_priv(transfer->dev_handle);
 	struct usbfs_urb *urb;
-	int r;
 
 	if (transfer->length - LIBUSB_CONTROL_SETUP_SIZE > MAX_CTRL_BUFFER_LENGTH)
 		return LIBUSB_ERROR_INVALID_PARAM;
@@ -2479,6 +2477,7 @@ static int submit_control_transfer(struct usbi_transfer *itransfer)
 	urb = (struct usbfs_urb *)calloc(1, sizeof(*urb));
 	if (!urb)
 		return LIBUSB_ERROR_NO_MEM;
+
 	tpriv->urbs = urb;
 	tpriv->num_urbs = 1;
 	tpriv->reap_action = NORMAL;
@@ -2489,8 +2488,7 @@ static int submit_control_transfer(struct usbi_transfer *itransfer)
 	urb->buffer = transfer->buffer;
 	urb->buffer_length = transfer->length;
 
-	r = ioctl(hpriv->fd, IOCTL_USBFS_SUBMITURB, urb);
-	if (r < 0) {
+	if (ioctl(hpriv->fd, IOCTL_USBFS_SUBMITURB, urb) < 0) {
 		free(urb);
 		tpriv->urbs = NULL;
 		if (errno == ENODEV)
@@ -2499,7 +2497,8 @@ static int submit_control_transfer(struct usbi_transfer *itransfer)
 		usbi_err(usbi_transfer_ctx(transfer), "submiturb failed, errno=%d", errno);
 		return LIBUSB_ERROR_IO;
 	}
-	return 0;
+
+	return LIBUSB_SUCCESS;
 }
 
 static int op_submit_transfer(struct usbi_transfer *itransfer) REQUIRES(itransfer->lock)
@@ -2702,7 +2701,7 @@ cancel_remaining:
 
 out_unlock:
 	usbi_mutex_unlock(&itransfer->lock);
-	return 0;
+	return LIBUSB_SUCCESS;
 
 completed:
 	free(tpriv->urbs);
@@ -2832,7 +2831,7 @@ static int handle_iso_completion(struct usbi_transfer *itransfer,
 
 out:
 	usbi_mutex_unlock(&itransfer->lock);
-	return 0;
+	return LIBUSB_SUCCESS;
 }
 
 static int handle_control_completion(struct usbi_transfer *itransfer,
@@ -3001,7 +3000,7 @@ static int op_handle_events(struct libusb_context *ctx,
 			goto out;
 	}
 
-	r = 0;
+	r = LIBUSB_SUCCESS;
 out:
 	usbi_mutex_unlock(&ctx->open_devs_lock);
 	return r;
