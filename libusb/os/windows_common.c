@@ -567,6 +567,8 @@ static int windows_init(struct libusb_context *ctx)
 	bool winusb_backend_init = false;
 	int r;
 
+	usbi_mutex_init(&priv->scan_lock);
+
 	// NB: concurrent usage supposes that init calls are equally balanced with
 	// exit calls. If init is called more than exit, we will not exit properly
 	if (++init_count == 1) { // First init?
@@ -665,6 +667,7 @@ init_exit: // Holds semaphore here
 			htab_destroy();
 		}
 		--init_count;
+		usbi_mutex_destroy(&priv->scan_lock);
 	}
 
 	return r;
@@ -672,6 +675,8 @@ init_exit: // Holds semaphore here
 
 static void windows_exit(struct libusb_context *ctx)
 {
+	struct windows_context_priv *priv = (struct windows_context_priv *)usbi_get_context_priv(ctx);
+
 	windows_iocp_teardown(ctx);
 
 	// Only works if exits and inits are balanced exactly
@@ -686,6 +691,8 @@ static void windows_exit(struct libusb_context *ctx)
 		winusb_backend.exit(ctx);
 		htab_destroy();
 	}
+
+	usbi_mutex_destroy(&priv->scan_lock);
 }
 
 static int windows_set_option(struct libusb_context *ctx, enum libusb_option option, va_list ap)

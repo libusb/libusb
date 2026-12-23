@@ -206,6 +206,7 @@ static bool init_dlls(struct libusb_context *ctx)
 	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_Sibling, true);
 	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_DevNode_Status, true);
 	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_DevNode_Registry_PropertyA, true);
+	DLL_LOAD_FUNC(Cfgmgr32, CM_Get_DevNode_PropertyW, false);
 
 	// Prefixed to avoid conflict with header files
 	DLL_GET_HANDLE(ctx, AdvAPI32);
@@ -488,6 +489,51 @@ static struct libusb_device *get_ancestor(struct libusb_context *ctx,
 		*_parent_devinst = devinst;
 
 	return dev;
+}
+
+// DEVPKEY_Device_LastArrivalDate, which Windows 8 and later maintain
+static const DEVPROPKEY devpkey_last_arrival_date = {
+	{ 0x83da6326, 0x97a6, 0x4088, { 0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29 } }, 102
+};
+
+static bool arrival_date_known(const FILETIME *date)
+{
+	return (date->dwLowDateTime | date->dwHighDateTime) != 0;
+}
+
+/*
+ * When Windows last enumerated a devnode, zero if unknown.
+ *
+ * A device that restarts, or that is unplugged and plugged in again, keeps
+ * its instance ID, and Windows gives the same DEVINST to the same instance ID
+ * for the life of the process. The session ID therefore finds the previous
+ * libusb device, and only this date tells that it is not the same one.
+ */
+static FILETIME get_arrival_date(DEVINST devinst)
+{
+	FILETIME date;
+	DEVPROPTYPE type;
+	ULONG size = sizeof(date);
+
+	if ((CM_Get_DevNode_PropertyW == NULL)
+			|| (CM_Get_DevNode_PropertyW(devinst, &devpkey_last_arrival_date, &type, (PBYTE)&date, &size, 0) != CR_SUCCESS)
+			|| (type != DEVPROP_TYPE_FILETIME) || (size != sizeof(date)))
+		memset(&date, 0, sizeof(date));
+
+	return date;
+}
+
+// An unknown date, on either side, proves nothing: the device is kept
+static bool device_arrived_again(const struct winusb_device_priv *priv, DEVINST devinst)
+{
+	FILETIME date;
+
+	if (!arrival_date_known(&priv->arrival_date))
+		return false;
+
+	date = get_arrival_date(devinst);
+
+	return arrival_date_known(&date) && (CompareFileTime(&priv->arrival_date, &date) != 0);
 }
 
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
@@ -2168,6 +2214,7 @@ exit:
  */
 static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_devs **_discdevs)
 {
+	struct windows_context_priv *ctx_priv = (struct windows_context_priv *)usbi_get_context_priv(ctx);
 	struct discovered_devs *discdevs;
 	HDEVINFO *dev_info, dev_info_intf, dev_info_enum;
 	SP_DEVINFO_DATA dev_info_data;
@@ -2252,6 +2299,11 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 		free((void *)guid_list);
 		return LIBUSB_ERROR_OTHER;
 	}
+
+	// Without hotplug support an application can enumerate from several
+	// threads. Two enumerations must not both create, or both replace, the
+	// device of a session: the context would hold two devices for it
+	usbi_mutex_lock(&ctx_priv->scan_lock);
 
 	for (pass = 0; ((pass < nb_guids) && (r == LIBUSB_SUCCESS)); pass++) {
 		pass_type = MIN(pass, EXT_PASS);
@@ -2441,7 +2493,7 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 						LOOP_BREAK(LIBUSB_ERROR_NO_MEM);
 					// Initialize priv (including interface_lock) and the
 					// fields read by concurrent enumeration paths
-					// (dev_id, class_guid) BEFORE making the device visible
+					// (dev_id, class_guid, arrival_date) BEFORE making the device visible
 					// via usbi_attach_device or usbi_connect_device. This
 					// closes a use-after-free in the HOTPLUG error path:
 					// if usbi_attach_device runs before _strdup(dev_id) and
@@ -2454,6 +2506,9 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 					priv = winusb_device_priv_init(dev);
 					priv->dev_id = _strdup(dev_id);
 					priv->class_guid = dev_info_data.ClassGuid;
+					// Read before init_device() caches the device state, so that a
+					// restart between the two makes the next scan replace the device
+					priv->arrival_date = get_arrival_date(dev_info_data.DevInst);
 					if (priv->dev_id == NULL) {
 						libusb_unref_device(dev);
 						LOOP_BREAK(LIBUSB_ERROR_NO_MEM);
@@ -2472,14 +2527,15 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 
 					priv = (struct winusb_device_priv *)usbi_get_device_priv(dev);
 
-					if (priv->root_hub && dev->bus_number == bus_number + 1) {
-						// The bus number has already been assigned
-						bus_number++;
-					}
-
+					// The GEN pass runs after the passes that set the interface
+					// path: a device that it put in place of another would have no
+					// path. So it compares the date only for a device without a
+					// path, and a later change waits for the next enumeration
 					if (strcmp(priv->dev_id, dev_id) != 0 ||
-							!usbi_guid_equal(&priv->class_guid, &dev_info_data.ClassGuid)) {
-						usbi_dbg(ctx, "device instance ID or class GUID for session [%lX] changed", session_id);
+							!usbi_guid_equal(&priv->class_guid, &dev_info_data.ClassGuid) ||
+							((pass != GEN_PASS || priv->path == NULL) &&
+							 device_arrived_again(priv, dev_info_data.DevInst))) {
+						usbi_dbg(ctx, "device instance ID, class GUID or arrival date for session [%lX] changed", session_id);
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
 						windows_remove_device(dev);
 #else
@@ -2487,6 +2543,13 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 #endif
 						libusb_unref_device(dev); // the ref taken by the session lookup
 						goto alloc_device;
+					}
+
+					// After the check above: a root hub that is replaced gets
+					// its bus number again when it is set up
+					if (priv->root_hub && dev->bus_number == bus_number + 1) {
+						// The bus number has already been assigned
+						bus_number++;
 					}
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
 					priv->seen_during_scan = true;
@@ -2649,6 +2712,8 @@ static int winusb_get_device_list(struct libusb_context *ctx, struct discovered_
 			}
 		}
 	}
+
+	usbi_mutex_unlock(&ctx_priv->scan_lock);
 
 	pSetupDiDestroyDeviceInfoList(dev_info_intf);
 
