@@ -313,12 +313,6 @@ static int parse_ihex(FILE *image, void *context,
 		off = (unsigned int)strtoul(buf+3, NULL, 16);
 		buf[7] = tmp;
 
-		/* Initialize data_addr */
-		if (first_line) {
-			data_addr = off;
-			first_line = 0;
-		}
-
 		/* Read the record type */
 		tmp = buf[9];
 		buf[9] = 0;
@@ -332,9 +326,19 @@ static int parse_ihex(FILE *image, void *context,
 			break;
 		}
 
+		/* The 8051 has 16-bit addresses, so an upper address of 0 is a no-op */
+		if (type == 4 && strncmp(buf+9, "0000", 4) == 0)
+			continue;
+
 		if (type != 0) {
 			logerror("unsupported record type: %u\n", type);
 			return -3;
+		}
+
+		/* Initialize data_addr */
+		if (first_line) {
+			data_addr = off;
+			first_line = 0;
 		}
 
 		if ((len * 2) + 11 > strlen(buf)) {
