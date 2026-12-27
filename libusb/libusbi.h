@@ -1578,14 +1578,25 @@ int usbi_get_interface_string_index(libusb_device *dev,
 	uint8_t config_value, uint8_t interface_number, uint8_t alt_setting,
 	uint8_t *index_out);
 
+/* Offset of struct usbi_transfer from the private transfer data in front of it.
+ * PTR_ALIGN() is not sufficient: on 32-bit targets struct usbi_transfer can
+ * need a larger alignment than a pointer. */
+static inline size_t usbi_transfer_priv_aligned_size(void)
+{
+	struct align { char c; struct usbi_transfer itransfer; };
+	const size_t alignment = offsetof(struct align, itransfer);
+
+	return (usbi_backend.transfer_priv_size + alignment - 1) & ~(alignment - 1);
+}
+
 static inline struct usbi_transfer *usbi_transfer_priv_to_usbi_transfer(void *transfer_priv)
 {
-	return (struct usbi_transfer *)((unsigned char *)(transfer_priv) + PTR_ALIGN(usbi_backend.transfer_priv_size));
+	return (struct usbi_transfer *)((unsigned char *)(transfer_priv) + usbi_transfer_priv_aligned_size());
 }
 
 static inline void *usbi_transfer_to_transfer_priv(const struct usbi_transfer *itransfer)
 {
-	return (void *)((unsigned char *)(itransfer) - PTR_ALIGN(usbi_backend.transfer_priv_size));
+	return (void *)((unsigned char *)(itransfer) - usbi_transfer_priv_aligned_size());
 }
 
 static inline struct libusb_transfer *usbi_transfer_to_libusb_transfer(const struct usbi_transfer *itransfer)

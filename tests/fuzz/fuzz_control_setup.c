@@ -25,10 +25,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     struct libusb_transfer *transfer;
     struct usbi_transfer *itransfer;
     unsigned char *buffer;
-    unsigned char *ptr;
     uint8_t bmRequestType, bRequest;
     uint16_t wValue, wIndex, wLength;
-    size_t payload_len, priv_size;
+    size_t payload_len;
 
     /* The first 8 bytes become the setup fields, the rest is payload. */
     if (size < 8)
@@ -59,9 +58,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     itransfer = LIBUSB_TRANSFER_TO_USBI_TRANSFER(transfer);
     usbi_mutex_destroy(&itransfer->lock);
-    priv_size = PTR_ALIGN(usbi_backend.transfer_priv_size);
-    ptr = (unsigned char *)itransfer - priv_size;
-    free(ptr);
+    free(usbi_transfer_to_transfer_priv(itransfer));
     free(buffer);
 
     return 0;
