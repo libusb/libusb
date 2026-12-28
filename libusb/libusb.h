@@ -29,6 +29,36 @@
 #ifndef LIBUSB_H
 #define LIBUSB_H
 
+/* <https://clang.llvm.org/docs/BoundsSafety/BoundsSafety.html> */
+#if defined(__has_include)
+#if __has_include(<ptrcheck.h>)
+#include <ptrcheck.h>
+#define LIBUSB_HAS_PTR_CHECK
+#define LIBUSB_SINGLE __single
+#define LIBUSB_UNSAFE_INDEXABLE __unsafe_indexable
+#define LIBUSB_COUNTED_BY(N) __counted_by(N)
+#define LIBUSB_COUNTED_BY_OR_NULL(N) __counted_by_or_null(N)
+#define LIBUSB_SIZED_BY(N) __sized_by(N)
+#define LIBUSB_SIZED_BY_OR_NULL(N) __sized_by_or_null(N)
+#define LIBUSB_ENDED_BY(E) __ended_by(E)
+#define LIBUSB_TERMINATED_BY(T) __terminated_by(T)
+#define LIBUSB_NULL_TERMINATED __null_terminated
+#endif
+#endif
+
+/* Define the bounds safety annotations to nothing. */
+#if !defined(LIBUSB_HAS_PTR_CHECK)
+#define LIBUSB_SINGLE
+#define LIBUSB_UNSAFE_INDEXABLE
+#define LIBUSB_COUNTED_BY(N)
+#define LIBUSB_COUNTED_BY_OR_NULL(N)
+#define LIBUSB_SIZED_BY(N)
+#define LIBUSB_SIZED_BY_OR_NULL(N)
+#define LIBUSB_ENDED_BY(E)
+#define LIBUSB_TERMINATED_BY(T)
+#define LIBUSB_NULL_TERMINATED
+#endif
+
 #if defined(_MSC_VER)
 #pragma warning(push)
 /* Disable: warning C4200: nonstandard extension used : zero-sized array in struct/union */
