@@ -1658,7 +1658,7 @@ static inline bool usbi_is_xferout(const struct libusb_transfer *xfer)
 }
 
 /* DEPRECATED: backwards compatible macros.
- * Starting with libusb 1.0.31 several macros where changes to proper
+ * Starting with libusb 1.0.31 several macros were changed to proper
  * functions and renamed to be lowercase. These macros provide the old
  * spelling for backwards compatibility.
  */
