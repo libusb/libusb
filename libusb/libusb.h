@@ -2342,6 +2342,7 @@ static inline int libusb_get_descriptor(libusb_device_handle *dev_handle,
 
 /** \ingroup libusb_desc
  * Retrieve a descriptor from a device.
+ * \anchor libusb_get_string_descriptor
  * This is a convenience function which formulates the appropriate control
  * message to retrieve the descriptor. The string returned is Unicode, as
  * detailed in the USB specifications.
