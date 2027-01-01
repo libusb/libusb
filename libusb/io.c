@@ -1292,7 +1292,7 @@ struct libusb_transfer * LIBUSB_CALL libusb_alloc_transfer(
 	if (iso_packets < 0)
 		return NULL;
 
-	size_t priv_size = PTR_ALIGN(usbi_backend.transfer_priv_size);
+	size_t priv_size = usbi_transfer_priv_aligned_size();
 	size_t usbi_transfer_size = PTR_ALIGN(sizeof(struct usbi_transfer));
 	size_t libusb_transfer_size = PTR_ALIGN(sizeof(struct libusb_transfer));
 	size_t iso_packets_size = sizeof(struct libusb_iso_packet_descriptor) * (size_t)iso_packets;
