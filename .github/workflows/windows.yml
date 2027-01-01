@@ -7,12 +7,22 @@ on:
     tags:
       - '**'
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  msys2:
+    uses: ./.github/workflows/msys2.yml
+
+  msys2-arm64:
+    uses: ./.github/workflows/msys2_clang64-aarch64.yml
+
   watcom-header:
     name: Open Watcom 2.0 | Win32 public header
     runs-on: windows-2022
@@ -237,3 +247,23 @@ jobs:
           if ($env:FIRST_OUTCOME -ne 'success' -or $env:SECOND_OUTCOME -ne 'success') {
             throw "Build results: $env:FIRST_CONFIGURATION=$env:FIRST_OUTCOME, $env:SECOND_CONFIGURATION=$env:SECOND_OUTCOME"
           }
+
+  package:
+    name: Package Windows binaries
+    needs: [build, msys2, msys2-arm64]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '{build-windows-202[25]-Release-?(Hotplug-){Win32,x64,ARM64},libusb-*,build-msys2-clang64-aarch64}'
+          path: build/artifacts
+      - run: python .private/package-windows.py
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/libusb-*.7z
+          archive: false
+          if-no-files-found: error

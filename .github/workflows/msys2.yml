@@ -1,11 +1,6 @@
 name: MSYS2 build
 on:
-  push:
-    branches:
-      - master
-    tags:
-      - '**'
-  pull_request:
+  workflow_call:
 
 # Keep the long-running stress test on master unless a PR opts in with a
 # force_testcore or force_long_tests label. Labels are read from the event
@@ -16,10 +11,6 @@ env:
          contains(github.event.pull_request.labels.*.name, 'force_testcore') ||
          contains(github.event.pull_request.labels.*.name, 'force_long_tests'))
         && '--enable-testcore' || '' }}
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -40,6 +31,16 @@ jobs:
             packages: git mingw-w64-x86_64-cc mingw-w64-x86_64-autotools
             build_dir: build-MinGW-x64
             install_dir: libusb-MinGW-x64
+          - msystem: UCRT64
+            architecture: x64
+            packages: git mingw-w64-ucrt-x86_64-cc mingw-w64-ucrt-x86_64-autotools
+            build_dir: build-UCRT64
+            install_dir: libusb-UCRT64
+          - msystem: CLANG64
+            architecture: x64
+            packages: git mingw-w64-clang-x86_64-cc mingw-w64-clang-x86_64-autotools
+            build_dir: build-CLANG64
+            install_dir: libusb-CLANG64
     defaults:
       run:
         shell: msys2 {0}
@@ -58,14 +59,14 @@ jobs:
       # winsock order with #warning, not an error.
       - name: Check public header include order
         run: >-
-          gcc -fsyntax-only -Wall -Wextra -Werror -Ilibusb
+          cc -fsyntax-only -Wall -Wextra -Werror -Ilibusb
           .private/win32-header-check.c &&
-          gcc -fsyntax-only -Wall -Wextra -Werror -DWIN32_LEAN_AND_MEAN -Ilibusb
+          cc -fsyntax-only -Wall -Wextra -Werror -DWIN32_LEAN_AND_MEAN -Ilibusb
           .private/win32-header-check.c
       - name: bootstrap
         run: ./bootstrap.sh
       - name: Build, test and install
-        # GCC on MSYS2 doesn't have ASAN support (but Clang does).
+        # Keep the CLANG64 ASan run separate from the distributable binaries.
         run: >-
           workspace=$(cygpath -u "$GITHUB_WORKSPACE") &&
           ./.private/ci-build.sh
