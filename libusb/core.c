@@ -2627,7 +2627,7 @@ int API_EXPORTED libusb_init(libusb_context **ctx)
  * \returns 0 on success, or a LIBUSB_ERROR code on failure
  * \see libusb_contexts
  */
-int API_EXPORTED libusb_init_context(libusb_context **ctx, const struct libusb_init_option options[], int num_options)
+int API_EXPORTED libusb_init_context(libusb_context **ctx, const struct libusb_init_option options[LIBUSB_COUNTED_BY_OR_NULL(num_options)], int num_options)
 {
 	size_t priv_size = usbi_backend.context_priv_size;
 	int r;

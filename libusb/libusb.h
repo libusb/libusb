@@ -1844,7 +1844,7 @@ struct libusb_init_option {
 };
 
 int LIBUSB_CALL libusb_init(libusb_context **ctx);
-int LIBUSB_CALL libusb_init_context(libusb_context **ctx, const struct libusb_init_option options[], int num_options);
+int LIBUSB_CALL libusb_init_context(libusb_context **ctx, const struct libusb_init_option options[LIBUSB_COUNTED_BY_OR_NULL(num_options)], int num_options);
 void LIBUSB_CALL libusb_exit(libusb_context *ctx);
 void LIBUSB_CALL libusb_set_debug(libusb_context *ctx, int level);
 /* may be deprecated in the future in favor of lubusb_init_context()+libusb_set_option() */
