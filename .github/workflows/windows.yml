@@ -259,7 +259,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: '{build-windows-202[25]-Release-?(Hotplug-){Win32,x64,ARM64},libusb-*,build-msys2-clang64-aarch64}'
+          pattern: '{build-windows-*-Release-?(Hotplug-){Win32,x64,ARM64},libusb-{MinGW-*,UCRT64,CLANG64},build-msys2-clang64-aarch64}'
           path: build/artifacts
       - run: python .private/package-windows.py
       - uses: actions/upload-artifact@v7

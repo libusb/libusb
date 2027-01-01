@@ -1,16 +1,15 @@
 """Assemble the Windows archive from this workflow run's release builds."""
 
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
 import tempfile
+from xml.etree import ElementTree
 
 
 ARTIFACTS = Path("build/artifacts")
-EXAMPLES = ("dpfp", "dpfp_threaded", "fxload", "hotplugtest", "listdevs",
-	"sam3u_benchmark", "testlibusb", "xusb")
 MACHINES = {"Win32": 0x014c, "x64": 0x8664, "ARM64": 0xaa64}
 
 
@@ -28,7 +27,7 @@ def package_version():
 	return version
 
 
-def copy(source, destination, architecture=None):
+def copy(source, directory, architecture=None, *, name=None):
 	if not source.stat().st_size:
 		raise ValueError(f"Empty package input: {source}")
 	if architecture:
@@ -38,34 +37,46 @@ def copy(source, destination, architecture=None):
 			binary.seek(int.from_bytes(binary.read(4), "little"))
 			if binary.read(6) != b"PE\0\0" + MACHINES[architecture].to_bytes(2, "little"):
 				raise ValueError(f"Expected a {architecture} binary: {source}")
-	destination.parent.mkdir(parents=True, exist_ok=True)
-	shutil.copyfile(source, destination)
+	directory.mkdir(parents=True, exist_ok=True)
+	shutil.copyfile(source, directory / (name or source.name))
+
+
+def stage_msvc(src, dest, arch, examples):
+	copy(src / "dll/libusb-1.0.dll", dest / "dll", arch)
+	for ext in ("lib", "pdb", "exp"):
+		copy(src / f"dll/libusb-1.0.{ext}", dest / "dll")
+	for ext in ("lib", "pdb"):
+		copy(src / f"lib/libusb-1.0.{ext}", dest / "static")
+	for name in examples:
+		copy(src / name, dest / "examples", arch)
 
 
 def stage(root):
-	copy(Path("COPYING"), root / "COPYING")
-	copy(Path(".private/wbs.txt"), root / "README.txt")
-	copy(Path("libusb/libusb.h"), root / "include/libusb.h")
-	copy(Path("libusb/libusb-1.0.def"), root / "libusb-1.0.def")
+	copy(Path("COPYING"), root)
+	copy(Path(".private/wbs.txt"), root, name="README.txt")
+	copy(Path("libusb/libusb.h"), root / "include")
+	copy(Path("libusb/libusb-1.0.def"), root)
 	for source in Path("examples").glob("*.[ch]"):
-		copy(source, root / "examples" / source.name)
+		copy(source, root / "examples")
+
+	# Tests share the output directory. Multiple example projects can use the same source.
+	examples = []
+	for project in Path("msvc").glob("*.vcxproj"):
+		sources = ElementTree.parse(project).iterfind(".//{*}ClCompile[@Include]")
+		if any(PureWindowsPath(s.get("Include")).parent.name == "examples" for s in sources):
+			examples.append(project.stem + ".exe")
+	if not examples:
+		raise ValueError("No MSVC example projects found")
 
 	# The artifact prefix identifies the runner image, not the Visual Studio release.
-	for runner, vs in (("2022", "VS2022"), ("2025", "VS2026")):
-		for arch, folder in (("Win32", "MS32"), ("x64", "MS64"), ("ARM64", "ARM64")):
+	for arch, folder in (("Win32", "MS32"), ("x64", "MS64"), ("ARM64", "ARM64")):
+		if arch != "ARM64":
+			src = ARTIFACTS / f"build-windows-2022-v142-Release-{arch}"
+			stage_msvc(src, root / "VS2019" / folder, arch, examples)
+		for runner, vs in (("2022", "VS2022"), ("2025", "VS2026")):
 			for config, suffix in (("Release", ""), ("Release-Hotplug", "-hotplug")):
 				src = ARTIFACTS / f"build-windows-{runner}-{config}-{arch}"
-				dest = root / vs / (folder + suffix)
-				copy(src / "dll/libusb-1.0.dll", dest / "dll/libusb-1.0.dll", arch)
-				for ext in ("lib", "pdb", "exp"):
-					name = f"libusb-1.0.{ext}"
-					copy(src / "dll" / name, dest / "dll" / name)
-				for ext in ("lib", "pdb"):
-					name = f"libusb-1.0.{ext}"
-					copy(src / "lib" / name, dest / "static" / name)
-				for example in EXAMPLES:
-					name = example + ".exe"
-					copy(src / name, dest / "examples" / name, arch)
+				stage_msvc(src, root / vs / (folder + suffix), arch, examples)
 
 	for artifact, folder, arch in (
 		("libusb-MinGW-Win32", "MinGW32", "Win32"),
@@ -77,9 +88,9 @@ def stage(root):
 		src = ARTIFACTS / artifact
 		# The ARM64 job uploads the three files directly, without make install.
 		bin_dir, lib_dir = (src, src) if arch == "ARM64" else (src / "bin", src / "lib")
-		copy(bin_dir / "libusb-1.0.dll", root / folder / "dll/libusb-1.0.dll", arch)
+		copy(bin_dir / "libusb-1.0.dll", root / folder / "dll", arch)
 		for name in ("libusb-1.0.a", "libusb-1.0.dll.a"):
-			copy(lib_dir / name, root / folder / "static" / name)
+			copy(lib_dir / name, root / folder / "static")
 
 
 def main():
