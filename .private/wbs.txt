@@ -7,10 +7,12 @@
 
 o Visual Studio:
   - Open existing or create a new project for your application
-  - Copy libusb.h, from the include\libusb-1.0\ directory, into your project and
+  - Copy libusb.h from the include\ directory into your project and
     make sure that the location where the file reside appears in the 'Additional
     Include Directories' section (Configuration Properties -> C/C++ -> General).
-  - Copy the relevant .lib file from MS32\ or MS64\ and add 'libusb-1.0.lib' to
+  - Select MS32 or MS64 under VS2019, VS2022 or VS2026. VS2022 and VS2026
+    also include ARM64 and variants with the -hotplug suffix.
+  - Copy the .lib file from dll\ or static\ and add 'libusb-1.0.lib' to
     your 'Additional Dependencies' (Configuration Properties -> Linker -> Input)
     Also make sure that the directory where libusb-1.0.lib resides is added to
     'Additional Library Directories' (Configuration Properties -> Linker
@@ -21,12 +23,14 @@ o Visual Studio:
   - Compile and run your application. If you use the DLL version of libusb-1.0,
     remember that the DLL needs to be in the DLL search path of your application.
 
-o MinGW/cygwin
-  - Copy libusb.h, from include/libusb-1.0/ to your default include directory,
-    and copy the MinGW32/ or MinGW64/ .a files to your default library directory.
+o MSYS2 (MinGW32, MinGW64, UCRT64, CLANG64, CLANGARM64)
+  - Copy libusb.h from include/ to your default include directory,
+    and copy the .a files from your environment's static/ directory to your
+    default library directory.
     Or, if you don't want to use the default locations, make sure that you feed
     the relevant -I and -L options to the compiler.
-  - Add the '-lusb-1.0' linker option when compiling.
+  - Pass the path to libusb-1.0.a for static linking or libusb-1.0.dll.a for
+    dynamic linking. By default, -lusb-1.0 prefers the DLL import library.
 
 o Additional information:
   - The libusb 1.0 API documentation can be accessed at:
