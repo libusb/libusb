@@ -3108,9 +3108,8 @@ static int submit_iso_transfer(struct usbi_transfer *itransfer) REQUIRES(itransf
 
   /* copy the frame list from the libusb descriptor (the structures differ only is member order) */
   for (i = 0 ; i < transfer->num_iso_packets ; i++) {
-    unsigned int length = transfer->iso_packet_desc[i].length;
-    assert(length <= UINT16_MAX);
-    tpriv->isoc_framelist[i].frReqCount = (UInt16)length;
+    /* check_transfer_lengths() has checked that the length fits */
+    tpriv->isoc_framelist[i].frReqCount = (UInt16)transfer->iso_packet_desc[i].length;
   }
 
   /* determine the interface/endpoint to use */
@@ -3229,6 +3228,54 @@ static int submit_control_transfer(struct usbi_transfer *itransfer) REQUIRES(itr
   return darwin_to_libusb (kresult);
 }
 
+/* IOKit takes the control and isochronous lengths from the request, not from
+   transfer->length, so it cannot detect that they exceed the buffer. */
+static int check_transfer_lengths(const struct libusb_transfer *transfer) {
+  if (transfer->length < 0) {
+    usbi_err (usbi_transfer_ctx (transfer), "invalid transfer length %d", transfer->length);
+    return LIBUSB_ERROR_INVALID_PARAM;
+  }
+
+  if (LIBUSB_TRANSFER_TYPE_CONTROL == transfer->type) {
+    const struct libusb_control_setup *setup = (const struct libusb_control_setup *)transfer->buffer;
+    const size_t length = (size_t)transfer->length;
+
+    if (length < LIBUSB_CONTROL_SETUP_SIZE ||
+        OSSwapLittleToHostInt16 (setup->wLength) > length - LIBUSB_CONTROL_SETUP_SIZE) {
+      usbi_err (usbi_transfer_ctx (transfer), "transfer length %d is too small for the control request", transfer->length);
+      return LIBUSB_ERROR_INVALID_PARAM;
+    }
+  } else if (LIBUSB_TRANSFER_TYPE_ISOCHRONOUS == transfer->type) {
+    uint64_t total_length = 0;
+
+    if (transfer->num_iso_packets < 1) {
+      usbi_err (usbi_transfer_ctx (transfer), "invalid number of iso packets %d", transfer->num_iso_packets);
+      return LIBUSB_ERROR_INVALID_PARAM;
+    }
+
+    for (int i = 0 ; i < transfer->num_iso_packets ; i++) {
+      unsigned int packet_length = transfer->iso_packet_desc[i].length;
+
+      /* IOUSBIsocFrame has 16-bit lengths */
+      if (packet_length > UINT16_MAX) {
+        usbi_err (usbi_transfer_ctx (transfer), "iso packet length of %u bytes exceeds maximum of %u bytes",
+                  packet_length, (unsigned int)UINT16_MAX);
+        return LIBUSB_ERROR_INVALID_PARAM;
+      }
+
+      total_length += packet_length;
+    }
+
+    if (total_length > (uint64_t)transfer->length) {
+      usbi_err (usbi_transfer_ctx (transfer), "iso packets need %" PRIu64 " bytes but the transfer length is %d",
+                total_length, transfer->length);
+      return LIBUSB_ERROR_INVALID_PARAM;
+    }
+  }
+
+  return LIBUSB_SUCCESS;
+}
+
 static int darwin_submit_transfer(struct usbi_transfer *itransfer) REQUIRES(itransfer->lock) {
   struct libusb_transfer *transfer = usbi_transfer_to_libusb_transfer(itransfer);
   struct darwin_transfer_priv *tpriv = (struct darwin_transfer_priv *)usbi_get_transfer_priv(itransfer);
@@ -3236,6 +3283,10 @@ static int darwin_submit_transfer(struct usbi_transfer *itransfer) REQUIRES(itra
   /* transfers may be resubmitted; clear the cached zero-length-packet pipe
      unless this submission sets it again */
   tpriv->zlp_interface = NULL;
+
+  int ret = check_transfer_lengths(transfer);
+  if (LIBUSB_SUCCESS != ret)
+    return ret;
 
   switch (transfer->type) {
   case LIBUSB_TRANSFER_TYPE_CONTROL:
