@@ -223,7 +223,6 @@ static int parse_interface(libusb_context *ctx,
 		ifp->bDescriptorType = bDescriptorType;
 		ifp->bInterfaceNumber = bInterfaceNumber;
 		ifp->bAlternateSetting = bAlternateSetting;
-		ifp->bNumEndpoints = bNumEndpoints;
 		ifp->bInterfaceClass = bInterfaceClass;
 		ifp->bInterfaceSubClass = bInterfaceSubClass;
 		ifp->bInterfaceProtocol = bInterfaceProtocol;
@@ -231,6 +230,7 @@ static int parse_interface(libusb_context *ctx,
 		ifp->extra = NULL;
 		ifp->extra_length = 0;
 		ifp->endpoint = NULL;
+		ifp->bNumEndpoints = 0;
 
 		usb_interface->altsetting = altsetting;
 		usb_interface->num_altsetting++;
@@ -239,9 +239,9 @@ static int parse_interface(libusb_context *ctx,
 			interface_number = ifp->bInterfaceNumber;
 
 		/* Skip over the interface */
-		buffer += ifp->bLength;
-		parsed += ifp->bLength;
-		size -= ifp->bLength;
+		buffer += bLength;
+		parsed += bLength;
+		size -= bLength;
 
 		begin = buffer;
 
@@ -258,10 +258,6 @@ static int parse_interface(libusb_context *ctx,
 				usbi_warn(ctx,
 					  "short extra intf desc read %d/%u",
 					  size, header->bLength);
-				/* Keep the invariant: bNumEndpoints > 0 implies
-				 * endpoint != NULL. The endpoint array isn't
-				 * allocated yet on this early return. */
-				ifp->bNumEndpoints = 0;
 				return parsed;
 			}
 
@@ -293,22 +289,26 @@ static int parse_interface(libusb_context *ctx,
 			ifp->extra_length = (int)len;
 		}
 
-		if (ifp->bNumEndpoints > 0) {
+		if (bNumEndpoints > 0) {
 			struct libusb_endpoint_descriptor *endpoint;
-			uint8_t i;
-
-			endpoint = (struct libusb_endpoint_descriptor *)calloc(ifp->bNumEndpoints, sizeof(*endpoint));
+			endpoint = (struct libusb_endpoint_descriptor *)calloc(bNumEndpoints, sizeof(*endpoint));
 			if (!endpoint) {
 				r = LIBUSB_ERROR_NO_MEM;
 				goto err;
 			}
 
+			/* Optimistically assume all endpoints will parse. */
 			ifp->endpoint = endpoint;
-			for (i = 0; i < ifp->bNumEndpoints; i++) {
+			ifp->bNumEndpoints = bNumEndpoints;
+
+			for (uint8_t i = 0; i < bNumEndpoints; i++) {
 				r = parse_endpoint(ctx, endpoint + i, buffer, size);
-				if (r < 0)
+				if (r < 0) {
 					goto err;
+				}
 				if (r == 0) {
+					/* Truncate down to the number of endpoints successfully parsed. */
+					ifp->endpoint = endpoint;
 					ifp->bNumEndpoints = i;
 					break;
 				}
