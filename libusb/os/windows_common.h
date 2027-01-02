@@ -302,6 +302,8 @@ struct winusb_device_priv {
 	struct hid_device_priv *hid;
 	PUSB_CONFIGURATION_DESCRIPTOR *config_descriptor; // list of pointers to the cached config descriptors
 	GUID class_guid; // checked for change during re-enumeration
+	FILETIME arrival_date; // when Windows last enumerated the devnode, zero if
+	                       // unknown; checked for change during re-enumeration
 };
 
 struct usbdk_device_handle_priv {
@@ -407,6 +409,7 @@ struct windows_context_priv {
 	HANDLE completion_port;
 	HANDLE completion_port_thread;
 	usbi_atomic_t completion_port_state; // enum windows_iocp_state
+	usbi_mutex_t scan_lock; // one WinUSB enumeration at a time in this context
 #if defined(LIBUSB_WINDOWS_HOTPLUG)
 	bool initial_scan_started; // protected by active_contexts_lock
 #endif
